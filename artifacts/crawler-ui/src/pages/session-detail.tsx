@@ -124,6 +124,7 @@ export default function SessionDetail() {
                           <TableHead className="font-mono">Local File</TableHead>
                           <TableHead className="font-mono text-right">Depth</TableHead>
                           <TableHead className="font-mono text-right">Links</TableHead>
+                          <TableHead className="font-mono text-right">Assets</TableHead>
                           <TableHead className="font-mono text-right">Open</TableHead>
                         </TableRow>
                       </TableHeader>
@@ -145,6 +146,7 @@ export default function SessionDetail() {
                             </TableCell>
                             <TableCell className="font-mono text-right">{page.depth}</TableCell>
                             <TableCell className="font-mono text-right">{page.links?.length || 0}</TableCell>
+                            <TableCell className="font-mono text-right text-primary">{(page as any).assetsDownloaded || 0}</TableCell>
                             <TableCell className="text-right">
                               {page.status === 'success' && page.localPath && (
                                 <a

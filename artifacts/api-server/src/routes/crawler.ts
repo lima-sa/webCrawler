@@ -123,7 +123,13 @@ router.get("/viewer/site/:sessionId/{*splat}", async (req, res, next): Promise<v
     return;
   }
 
-  const splat = (req.params as any).splat || "index.html";
+  const splatRaw = (req.params as any).splat;
+  const splatStr = Array.isArray(splatRaw)
+    ? splatRaw.join("/")
+    : typeof splatRaw === "string"
+      ? splatRaw
+      : "index.html";
+  const splat = splatStr || "index.html";
   const safePath = path.normalize(splat).replace(/^(\.\.[/\\])+/, "");
   const filePath = path.join(outputDir, safePath);
 
