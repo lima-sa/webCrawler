@@ -457,7 +457,8 @@ window.fetch = function(input, init) {
 | "Two-pass URL rewriting" | Статические ресурсы в HTML → локальные пути; динамические fetch() → через SW |
 | "Кросс-доменные ресурсы" | lusion.dev, CDN и т.д. — SW перехватывает по точному URL |
 | "JS-патч на лету" | `hoisted.js` модифицируется при отдаче — редиректы Astro-роутера заменяются на `void 0` |
-| "Guard script" | В `<head>` до всех скриптов — блокирует history-навигацию и перехватывает 401 в fetch |
+| "CDN_PATH rewrite" | Условное `hostname=="lusion.co"&&CDN_PATH="https://lusion.dev"` заменяется безусловным `CDN_PATH="/api/viewer/site/id/assets/lusion.dev"` — Three.js видит локальный путь всегда |
+| "Guard script" | В `<head>` до всех скриптов — fetch/XHR/Image прокси перехватывает оставшиеся кросс-доменные запросы к lusion.dev, vimeocdn.com и т.д. |
 | "BFS с глубиной" | Очередь URL + visited Set + ограничение depth |
 | "Персистентные сессии" | `_sessions_index.json` → History не теряется при рестарте сервера |
 
