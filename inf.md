@@ -146,6 +146,55 @@ cd artifacts/crawler-ui && pnpm run dev
 
 ---
 
+## Изоляция SPA-роутера (техническое решение)
+
+### Проблема
+
+Lusion.co использует Astro с клиентским роутером. Когда сайт открывается по нашему viewer-пути (`/api/viewer/site/{id}/`) вместо оригинального домена, Astro не находит роут и делает:
+
+```javascript
+// В hoisted.js (minified):
+console.error("route not found for path: " + this.path),
+window.location.href = window.location.origin  // редирект на http://localhost/
+```
+
+Это уводило iframe с сохранённого сайта, создавая бесконечную петлю перезагрузки.
+
+### Решение: Патч JS-бандла на лету
+
+При отдаче `hoisted.js` сервер заменяет редирект на no-op **без перезаписи файла**:
+
+```typescript
+// crawler.ts — функция patchJs()
+src = src.replace(
+  /window\.location\.href\s*=\s*window\.location\.origin/g,
+  "void 0"  // no-op: роутер логирует ошибку, но не навигирует
+);
+```
+
+Результат: Astro `console.error` срабатывает (не критично), но `window.location.href =` удалён → сайт остаётся на месте и Three.js запускается нормально.
+
+### Дополнительная защита (guard script в HTML)
+
+В `<head>` (до всех скриптов сайта) инжектируется охранный скрипт:
+
+```javascript
+// Блокируем history.pushState/replaceState за пределы viewer-пути
+history.pushState = function(st,ti,url) {
+  if (isViewerPath(url)) _origPush(st,ti,url);  // только viewer-пути
+};
+// Перехватываем fetch — возвращаем 200 {} вместо 401/403
+window.fetch = function(input, init) {
+  return _origFetch(input, init).then(resp =>
+    (resp.status === 401 || resp.status === 403)
+      ? new Response('{}', { status: 200 })
+      : resp
+  );
+};
+```
+
+---
+
 ## Демонстрация (собеседование)
 
 ### Сценарий:
@@ -166,7 +215,8 @@ cd artifacts/crawler-ui && pnpm run dev
 | "Service Worker = оффлайн-прокси" | SW перехватывает fetch(), возвращает локальные файлы |
 | "Two-pass URL rewriting" | Статические ресурсы в HTML → локальные пути; динамические fetch() → через SW |
 | "Кросс-доменные ресурсы" | lusion.dev, CDN и т.д. — SW перехватывает по точному URL |
-| "Path-based fallback" | SW также матчит по pathname (для относительных URL в JS) |
+| "JS-патч на лету" | `hoisted.js` модифицируется при отдаче — редиректы Astro-роутера заменяются на `void 0` |
+| "Guard script" | В `<head>` до всех скриптов — блокирует history-навигацию и перехватывает 401 в fetch |
 | "BFS с глубиной" | Очередь URL + visited Set + ограничение depth |
 | "Персистентные сессии" | `_sessions_index.json` → History не теряется при рестарте сервера |
 

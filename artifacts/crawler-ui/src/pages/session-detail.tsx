@@ -53,6 +53,14 @@ export default function SessionDetail() {
             Session {session.id.slice(0, 8)}
           </h1>
           <SessionStatusBadge status={session.status} />
+          {session.status === 'completed' && (
+            <Link href={`/view/${session.id}`}>
+              <Button size="sm" className="font-mono gap-2">
+                <ExternalLink className="h-3.5 w-3.5" />
+                Open Site
+              </Button>
+            </Link>
+          )}
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -149,15 +157,11 @@ export default function SessionDetail() {
                             <TableCell className="font-mono text-right text-primary">{(page as any).assetsDownloaded || 0}</TableCell>
                             <TableCell className="text-right">
                               {page.status === 'success' && page.localPath && (
-                                <a
-                                  href={`/api/viewer/site/${session.id}/${page.localPath}`}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                >
+                                <Link href={`/view/${session.id}`}>
                                   <Button variant="ghost" size="icon" className="h-7 w-7">
                                     <ExternalLink className="h-3.5 w-3.5" />
                                   </Button>
-                                </a>
+                                </Link>
                               )}
                             </TableCell>
                           </TableRow>

@@ -109,6 +109,119 @@ router.get("/viewer/sessions", async (_req, res): Promise<void> => {
   res.json(completed);
 });
 
+// Inject guard to isolate the saved page from the parent frame and prevent auth-redirect loops
+function patchAndGuardHtml(html: string, sessionId: string): string {
+  if (html.includes("__scrapeterm_guard")) return html; // already present
+
+  const viewerBase = `/api/viewer/site/${sessionId}/`;
+
+  const guard = `<script id="__scrapeterm_guard">
+/* SCRAPE_TERM: saved-site isolation guard */
+(function() {
+  try {
+    // ── 1. Parent-frame isolation ──────────────────────────────────────────
+    if (window.self !== window.top) {
+      var _self = window.self;
+      Object.defineProperty(window, 'top',    { get: function() { return _self; }, configurable: true });
+      Object.defineProperty(window, 'parent', { get: function() { return _self; }, configurable: true });
+    }
+
+    // ── 2. Spoof window.location so SPA routers see the site root ──────────
+    //    e.g. Astro checks pathname to match routes; '/api/viewer/...' won't match,
+    //    so it would redirect to '/'. We make it see '/' instead.
+    try {
+      Object.defineProperty(window.location, 'pathname', { get: function() { return '/'; }, configurable: true });
+      Object.defineProperty(window.location, 'href', {
+        get: function() { return 'https://lusion.co/'; },
+        configurable: true
+      });
+    } catch(e2) {}
+
+    // ── 3. Block navigation methods ────────────────────────────────────────
+    try { window.location.assign  = function() {}; } catch(e3) {}
+    try { window.location.replace = function() {}; } catch(e3) {}
+
+    // ── 4. history guard — block non-viewer pushState/replaceState ─────────
+    var _push    = history.pushState.bind(history);
+    var _replace = history.replaceState.bind(history);
+    function isViewerPath(p) {
+      return !p || p === '/' || p.startsWith('/api/viewer/site/') || p.startsWith('#');
+    }
+    history.pushState    = function(st,ti,url) {
+      try { if (isViewerPath(new URL(String(url||''), 'http://x').pathname)) _push(st,ti,url); } catch(e) { _push(st,ti,url); }
+    };
+    history.replaceState = function(st,ti,url) {
+      try { if (isViewerPath(new URL(String(url||''), 'http://x').pathname)) _replace(st,ti,url); } catch(e) { _replace(st,ti,url); }
+    };
+
+    // ── 5. fetch guard — block 401/403 to suppress auth-redirects ──────────
+    var _origFetch = window.fetch.bind(window);
+    window.fetch = function(input, init) {
+      return _origFetch(input, init).then(function(resp) {
+        if (resp.status === 401 || resp.status === 403) {
+          return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        return resp;
+      }).catch(function() {
+        return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+      });
+    };
+  } catch(e) {}
+})();
+</script>`;
+
+  // MUST be first in <head> — before any site scripts run
+  if (/<head[\s>]/i.test(html)) {
+    return html.replace(/(<head[^>]*>)/i, `$1\n${guard}`);
+  }
+  if (html.includes("</head>")) return html.replace("</head>", `${guard}\n</head>`);
+  return guard + "\n" + html;
+}
+
+// Patch JS bundles to suppress SPA-router redirects that escape the viewer.
+// lusion.co's Astro router does: window.location.href=window.location.origin  (on route-not-found)
+// and:                           location.href="https://lusion.co"+pathname+... (hard-coded domain nav)
+// We replace each with a void 0 no-op so the rest of the bundle executes normally.
+function patchJs(src: string): string {
+  // Pattern 1: route-not-found redirect to origin root
+  src = src.replace(/window\.location\.href\s*=\s*window\.location\.origin/g, "void 0");
+  // Pattern 2: hard-coded external domain redirect
+  src = src.replace(/location\.href\s*=\s*["']https?:\/\/[^"']+["']\s*\+\s*window\.location\.pathname[^,;)]*/g, "void 0");
+  return src;
+}
+
+function sendHtmlWithGuard(res: any, filePath: string, sessionId: string): void {
+  // Patch HTML: inject isolation guard
+  if (filePath.endsWith(".html")) {
+    try {
+      const raw = fs.readFileSync(filePath, "utf-8");
+      const html = patchAndGuardHtml(raw, sessionId);
+      res.setHeader("Content-Type", "text/html; charset=utf-8");
+      res.send(html);
+      return;
+    } catch {
+      // fall through to sendFile
+    }
+  }
+
+  // Patch JS bundles: neutralise navigation calls that break the viewer
+  if (filePath.endsWith(".js")) {
+    try {
+      const raw = fs.readFileSync(filePath, "utf-8");
+      const patched = patchJs(raw);
+      if (patched !== raw) {
+        res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+        res.send(patched);
+        return;
+      }
+    } catch {
+      // fall through to sendFile
+    }
+  }
+
+  res.sendFile(filePath);
+}
+
 router.get("/viewer/site/:sessionId/{*splat}", async (req, res, next): Promise<void> => {
   const sessionId = Array.isArray(req.params.sessionId) ? req.params.sessionId[0] : req.params.sessionId;
   // Derive outputDir from convention — works even after server restart (no in-memory session needed)
@@ -138,19 +251,19 @@ router.get("/viewer/site/:sessionId/{*splat}", async (req, res, next): Promise<v
   if (!fs.existsSync(filePath)) {
     const indexPath = path.join(outputDir, "index.html");
     if (fs.existsSync(indexPath)) {
-      res.sendFile(indexPath);
+      sendHtmlWithGuard(res, indexPath, sessionId);
       return;
     }
     const allHtml = fs.readdirSync(outputDir).filter((f) => f.endsWith(".html"));
     if (allHtml.length > 0) {
-      res.sendFile(path.join(outputDir, allHtml[0]));
+      sendHtmlWithGuard(res, path.join(outputDir, allHtml[0]), sessionId);
       return;
     }
     res.status(404).json({ error: "File not found" });
     return;
   }
 
-  res.sendFile(filePath);
+  sendHtmlWithGuard(res, filePath, sessionId);
 });
 
 router.get("/viewer/site/:sessionId", async (req, res): Promise<void> => {
@@ -165,7 +278,7 @@ router.get("/viewer/site/:sessionId", async (req, res): Promise<void> => {
 
   const indexPath = path.join(outputDir, "index.html");
   if (fs.existsSync(indexPath)) {
-    res.sendFile(indexPath);
+    sendHtmlWithGuard(res, indexPath, sessionId);
     return;
   }
 

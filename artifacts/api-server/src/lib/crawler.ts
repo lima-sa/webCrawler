@@ -292,6 +292,20 @@ function injectSwRegistration(html: string, sessionId: string): string {
 
   const script = `<script>
 (function() {
+  /* ── Parent-frame isolation guard ───────────────────────────────────────
+     When this page is embedded in an iframe (SCRAPE_TERM viewer), prevent
+     the site's JS from navigating the parent frame via window.top / window.parent.
+     We shadow those properties so any access returns window.self instead.
+  ──────────────────────────────────────────────────────────────────────── */
+  try {
+    if (window !== window.top) {
+      // Shadow window.top and window.parent with the current frame
+      Object.defineProperty(window, 'top', { get: function() { return window.self; }, configurable: true });
+      Object.defineProperty(window, 'parent', { get: function() { return window.self; }, configurable: true });
+    }
+  } catch(e) { /* ignore — already non-configurable in strict sandbox */ }
+
+  /* ── Service Worker registration ──────────────────────────────────────── */
   if (!('serviceWorker' in navigator)) {
     console.warn('[CrawlViewer] Service workers not supported');
     return;

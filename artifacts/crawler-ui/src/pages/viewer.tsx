@@ -1,4 +1,5 @@
 import { useListViewerSessions } from "@workspace/api-client-react";
+import { Link } from "wouter";
 import { Layout } from "@/components/layout";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -48,12 +49,12 @@ export default function ViewerList() {
                     </div>
                   </div>
                   
-                  <a href={`/api/viewer/site/${session.id}`} target="_blank" rel="noopener noreferrer" className="block">
+                  <Link href={`/view/${session.id}`} className="block">
                     <Button className="w-full gap-2 font-mono group-hover:bg-primary group-hover:text-primary-foreground transition-colors" variant="secondary" data-testid={`open-site-${session.id}`}>
                       OPEN SAVED SITE
                       <ExternalLink className="h-4 w-4" />
                     </Button>
-                  </a>
+                  </Link>
                 </CardContent>
               </Card>
             ))}

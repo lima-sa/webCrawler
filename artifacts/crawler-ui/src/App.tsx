@@ -5,6 +5,7 @@ import Home from "./pages/home";
 import SessionsList from "./pages/sessions";
 import SessionDetail from "./pages/session-detail";
 import ViewerList from "./pages/viewer";
+import ViewerSession from "./pages/viewer-session";
 import NotFound from "./pages/not-found";
 
 const queryClient = new QueryClient({
@@ -23,6 +24,7 @@ function Router() {
       <Route path="/sessions" component={SessionsList} />
       <Route path="/sessions/:id" component={SessionDetail} />
       <Route path="/viewer" component={ViewerList} />
+      <Route path="/view/:id" component={ViewerSession} />
       <Route component={NotFound} />
     </Switch>
   );
