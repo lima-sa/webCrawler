@@ -111,13 +111,10 @@ router.get("/viewer/sessions", async (_req, res): Promise<void> => {
 
 router.get("/viewer/site/:sessionId/{*splat}", async (req, res, next): Promise<void> => {
   const sessionId = Array.isArray(req.params.sessionId) ? req.params.sessionId[0] : req.params.sessionId;
+  // Derive outputDir from convention — works even after server restart (no in-memory session needed)
   const session = getSession(sessionId);
-  if (!session) {
-    res.status(404).json({ error: "Session not found" });
-    return;
-  }
+  const outputDir = session?.outputDir ?? path.join(os.homedir(), "crawled-sites", sessionId);
 
-  const outputDir = session.outputDir;
   if (!fs.existsSync(outputDir)) {
     res.status(404).json({ error: "Output directory not found" });
     return;
@@ -159,12 +156,8 @@ router.get("/viewer/site/:sessionId/{*splat}", async (req, res, next): Promise<v
 router.get("/viewer/site/:sessionId", async (req, res): Promise<void> => {
   const sessionId = Array.isArray(req.params.sessionId) ? req.params.sessionId[0] : req.params.sessionId;
   const session = getSession(sessionId);
-  if (!session) {
-    res.status(404).json({ error: "Session not found" });
-    return;
-  }
+  const outputDir = session?.outputDir ?? path.join(os.homedir(), "crawled-sites", sessionId);
 
-  const outputDir = session.outputDir;
   if (!fs.existsSync(outputDir)) {
     res.status(404).json({ error: "Output directory not found" });
     return;

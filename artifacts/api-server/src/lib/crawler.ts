@@ -3,10 +3,11 @@ import { execSync } from "child_process";
 import * as cheerio from "cheerio";
 import * as fs from "fs";
 import * as path from "path";
+import * as os from "os";
 import { URL } from "url";
 import { logger } from "./logger";
 
-// ─── Nix Chromium detection ───────────────────────────────────────────────────
+// ─── Nix Chromium ─────────────────────────────────────────────────────────────
 
 function findNixChromiumExecutable(): string | null {
   const candidates = [
@@ -18,124 +19,96 @@ function findNixChromiumExecutable(): string | null {
     if (fs.existsSync(p)) return p;
   }
   try {
-    const result = execSync(
-      "find /nix/store -maxdepth 3 -name 'chrome' -path '*/chrome-linux/chrome' 2>/dev/null | head -1",
-      { encoding: "utf-8", timeout: 8000 }
-    ).trim();
-    if (result) return result;
+    const r = execSync("find /nix/store -maxdepth 3 -name 'chrome' -path '*/chrome-linux/chrome' 2>/dev/null | head -1", { encoding: "utf-8", timeout: 8000 }).trim();
+    if (r) return r;
   } catch {}
   return null;
 }
 
 const NIX_CHROMIUM_EXECUTABLE = findNixChromiumExecutable();
 
-// ─── Types ───────────────────────────────────────────────────────────────────
+// ─── Types ────────────────────────────────────────────────────────────────────
 
 export type CrawlStatus = "pending" | "running" | "completed" | "stopped" | "error";
 export type LogLevel = "info" | "warn" | "error";
 
-export interface LogEntry {
-  time: string;
-  level: LogLevel;
-  message: string;
-  url: string | null;
-  depth: number | null;
-}
-
+export interface LogEntry { time: string; level: LogLevel; message: string; url: string | null; depth: number | null; }
 export interface PageEntry {
-  url: string;
-  localPath: string;
-  screenshotPath: string | null;
-  depth: number;
-  links: string[];
-  images: string[];
-  assetsDownloaded: number;
-  status: "success" | "error" | "skipped";
-  error: string | null;
+  url: string; localPath: string; screenshotPath: string | null;
+  depth: number; links: string[]; images: string[];
+  assetsDownloaded: number; status: "success" | "error" | "skipped"; error: string | null;
 }
-
 export interface CrawlSessionData {
-  id: string;
-  url: string;
-  depth: number;
-  status: CrawlStatus;
-  startedAt: string;
-  completedAt: string | null;
-  outputDir: string;
-  pagesCrawled: number;
-  imagesDownloaded: number;
-  linksFound: number;
-  error: string | null;
-  log: LogEntry[];
-  pages: PageEntry[];
+  id: string; url: string; depth: number; status: CrawlStatus;
+  startedAt: string; completedAt: string | null; outputDir: string;
+  pagesCrawled: number; imagesDownloaded: number; linksFound: number;
+  error: string | null; log: LogEntry[]; pages: PageEntry[];
 }
 
-// ─── Session store ────────────────────────────────────────────────────────────
+// ─── Session store ─────────────────────────────────────────────────────────────
+
+const CRAWLED_SITES_DIR = path.join(os.homedir(), "crawled-sites");
+const SESSIONS_INDEX_FILE = path.join(CRAWLED_SITES_DIR, "_sessions_index.json");
 
 const sessions = new Map<string, CrawlSessionData>();
 const abortControllers = new Map<string, AbortController>();
 
-export function getSession(id: string): CrawlSessionData | undefined {
-  return sessions.get(id);
+function persistSessions() {
+  try {
+    fs.mkdirSync(CRAWLED_SITES_DIR, { recursive: true });
+    const data = Array.from(sessions.values());
+    fs.writeFileSync(SESSIONS_INDEX_FILE, JSON.stringify(data, null, 2), "utf-8");
+  } catch {}
 }
 
+function loadPersistedSessions() {
+  try {
+    if (!fs.existsSync(SESSIONS_INDEX_FILE)) return;
+    const data: CrawlSessionData[] = JSON.parse(fs.readFileSync(SESSIONS_INDEX_FILE, "utf-8"));
+    for (const s of data) {
+      // Mark any previously-running sessions as stopped (server was restarted)
+      if (s.status === "running" || s.status === "pending") {
+        s.status = "stopped";
+        s.completedAt = s.completedAt ?? new Date().toISOString();
+      }
+      sessions.set(s.id, s);
+    }
+  } catch {}
+}
+
+// Load persisted sessions on module init
+loadPersistedSessions();
+
+export function getSession(id: string) { return sessions.get(id); }
 export function getAllSessions(): CrawlSessionData[] {
-  return Array.from(sessions.values()).sort(
-    (a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime()
-  );
+  return Array.from(sessions.values()).sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime());
 }
-
 export function stopSession(id: string): CrawlSessionData | null {
-  const session = sessions.get(id);
-  if (!session) return null;
-  const ctrl = abortControllers.get(id);
-  if (ctrl) ctrl.abort();
-  if (session.status === "running") {
-    session.status = "stopped";
-    session.completedAt = new Date().toISOString();
-  }
-  return session;
+  const s = sessions.get(id);
+  if (!s) return null;
+  abortControllers.get(id)?.abort();
+  if (s.status === "running") { s.status = "stopped"; s.completedAt = new Date().toISOString(); }
+  persistSessions();
+  return s;
 }
-
 export function createSession(id: string, url: string, depth: number, outputDir: string): CrawlSessionData {
-  const session: CrawlSessionData = {
-    id,
-    url,
-    depth,
-    status: "pending",
-    startedAt: new Date().toISOString(),
-    completedAt: null,
-    outputDir,
-    pagesCrawled: 0,
-    imagesDownloaded: 0,
-    linksFound: 0,
-    error: null,
-    log: [],
-    pages: [],
-  };
-  sessions.set(id, session);
-  return session;
+  const s: CrawlSessionData = { id, url, depth, status: "pending", startedAt: new Date().toISOString(), completedAt: null, outputDir, pagesCrawled: 0, imagesDownloaded: 0, linksFound: 0, error: null, log: [], pages: [] };
+  sessions.set(id, s);
+  persistSessions();
+  return s;
 }
 
 // ─── Logging ──────────────────────────────────────────────────────────────────
 
 function addLog(session: CrawlSessionData, level: LogLevel, message: string, url?: string, depth?: number) {
-  const entry: LogEntry = {
-    time: new Date().toISOString(),
-    level,
-    message,
-    url: url ?? null,
-    depth: depth ?? null,
-  };
+  const entry: LogEntry = { time: new Date().toISOString(), level, message, url: url ?? null, depth: depth ?? null };
   session.log.push(entry);
-  if (level === "error") {
-    logger.error({ sessionId: session.id, message, url, depth }, "crawler log");
-  } else {
-    logger.info({ sessionId: session.id, message, url, depth }, "crawler log");
-  }
+  level === "error"
+    ? logger.error({ sessionId: session.id, message, url, depth }, "crawler log")
+    : logger.info({ sessionId: session.id, message, url, depth }, "crawler log");
 }
 
-// ─── URL utilities ────────────────────────────────────────────────────────────
+// ─── URL utilities ─────────────────────────────────────────────────────────────
 
 function sanitizeFilename(url: string): string {
   try {
@@ -146,9 +119,7 @@ function sanitizeFilename(url: string): string {
     if (!p) p = "index";
     if (p.length > 80) p = p.slice(0, 80);
     return p;
-  } catch {
-    return "page_" + Math.random().toString(36).slice(2);
-  }
+  } catch { return "page_" + Math.random().toString(36).slice(2); }
 }
 
 function normalizeUrl(rawUrl: string, baseUrl: string): string | null {
@@ -158,411 +129,337 @@ function normalizeUrl(rawUrl: string, baseUrl: string): string | null {
     u.hash = "";
     if (u.protocol !== "http:" && u.protocol !== "https:") return null;
     return u.href;
-  } catch {
-    return null;
-  }
+  } catch { return null; }
 }
 
 function isSameDomain(url: string, base: string): boolean {
-  try {
-    return new URL(url).hostname === new URL(base).hostname;
-  } catch {
-    return false;
-  }
+  try { return new URL(url).hostname === new URL(base).hostname; } catch { return false; }
 }
 
-// ─── Asset interception ───────────────────────────────────────────────────────
+// ─── Asset interception ────────────────────────────────────────────────────────
 
-// Asset file extensions we want to capture
-const ASSET_EXTENSIONS = /\.(js|mjs|cjs|css|png|jpg|jpeg|gif|webp|svg|avif|woff|woff2|ttf|otf|eot|wasm|glb|gltf|bin|mp4|webm|ogg|mp3|json|ico)(\?.*)?$/i;
+const ASSET_EXT = /\.(js|mjs|cjs|css|png|jpg|jpeg|gif|webp|svg|avif|woff|woff2|ttf|otf|eot|wasm|glb|gltf|bin|mp4|webm|ogg|mp3|json|ico)(\?.*)?$/i;
+const ASSET_CT = ["javascript", "ecmascript", "css", "image/", "font/", "application/font", "application/wasm", "model/gltf", "application/octet-stream"];
 
-// Content types we want to capture
-const ASSET_CONTENT_TYPES = [
-  "javascript", "ecmascript",
-  "css",
-  "image/",
-  "font/", "application/font",
-  "application/wasm",
-  "model/gltf",
-  "application/octet-stream",
-  "application/json",
-  "audio/", "video/",
-];
-
-function shouldCaptureAsset(url: string, contentType: string): boolean {
+function shouldCapture(url: string, ct: string): boolean {
   if (!url || url.startsWith("data:") || url.startsWith("blob:") || url.startsWith("chrome-extension:")) return false;
-  if (ASSET_EXTENSIONS.test(url.split("?")[0])) return true;
-  return ASSET_CONTENT_TYPES.some((ct) => contentType.includes(ct));
+  if (ASSET_EXT.test(url.split("?")[0])) return true;
+  return ASSET_CT.some((t) => ct.includes(t));
 }
 
-function urlToLocalAssetPath(assetUrl: string, assetsDir: string): string {
-  try {
-    const u = new URL(assetUrl);
-    // Strip query params from path but use a hash suffix for uniqueness if needed
-    let pathname = u.pathname.replace(/^\//, "");
-    if (!pathname) pathname = "index";
-    const localPath = path.join(assetsDir, u.hostname, pathname);
-    return localPath;
-  } catch {
-    return path.join(assetsDir, "unknown", Math.random().toString(36).slice(2));
-  }
-}
-
-function assetLocalRelUrl(assetUrl: string, pageOutputDir: string, assetsDir: string): string | null {
+function urlToLocalPath(assetUrl: string, assetsDir: string): string {
   try {
     const u = new URL(assetUrl);
     let pathname = u.pathname.replace(/^\//, "");
-    if (!pathname) pathname = "index";
-    const localPath = path.join(assetsDir, u.hostname, pathname);
-    const rel = path.relative(pageOutputDir, localPath).replace(/\\/g, "/");
-    return rel;
-  } catch {
-    return null;
-  }
+    if (!pathname) pathname = "_root";
+    // include query hash for uniqueness if needed
+    const qhash = u.search ? "_" + Buffer.from(u.search).toString("base64").slice(0, 8) : "";
+    return path.join(assetsDir, u.hostname, pathname + qhash);
+  } catch { return path.join(assetsDir, "misc", Math.random().toString(36).slice(2)); }
 }
 
-interface PageAssets {
-  // assetAbsoluteUrl -> localFilePath
-  map: Map<string, string>;
-  dir: string;
+// Build the API URL for serving a local asset file
+function assetApiUrl(localAbsPath: string, assetsDir: string, sessionId: string): string | null {
+  try {
+    // localAbsPath = {assetsDir}/{hostname}/path/to/file
+    // assetsDir   = {outputDir}/assets
+    // API base    = /api/viewer/site/{sessionId}/
+    const rel = path.relative(assetsDir, localAbsPath).replace(/\\/g, "/");
+    return `/api/viewer/site/${sessionId}/assets/${rel}`;
+  } catch { return null; }
 }
+
+interface PageAssets { map: Map<string, string>; dir: string; } // absoluteUrl -> localAbsPath
 
 async function setupAssetInterception(page: Page, assetsDir: string, signal: AbortSignal): Promise<PageAssets> {
   const assetMap = new Map<string, string>();
-
   page.on("response", async (response: Response) => {
     if (signal.aborted) return;
     try {
       const url = response.url();
       if (!url || url.startsWith("data:") || url.startsWith("blob:")) return;
-
-      const contentType = response.headers()["content-type"] || "";
-      if (!shouldCaptureAsset(url, contentType)) return;
-
-      // Skip very large assets (> 50MB)
-      const contentLength = parseInt(response.headers()["content-length"] || "0", 10);
-      if (contentLength > 50 * 1024 * 1024) return;
-
-      const localPath = urlToLocalAssetPath(url, assetsDir);
-      if (fs.existsSync(localPath)) {
-        assetMap.set(url, localPath);
-        return;
-      }
-
+      const ct = response.headers()["content-type"] || "";
+      if (!shouldCapture(url, ct)) return;
+      const cl = parseInt(response.headers()["content-length"] || "0", 10);
+      if (cl > 80 * 1024 * 1024) return; // skip >80MB
+      const localPath = urlToLocalPath(url, assetsDir);
+      if (fs.existsSync(localPath)) { assetMap.set(url, localPath); return; }
       const body = await response.body().catch(() => null);
       if (!body || body.length === 0) return;
-
       fs.mkdirSync(path.dirname(localPath), { recursive: true });
       fs.writeFileSync(localPath, body);
       assetMap.set(url, localPath);
-    } catch {
-      // Ignore errors from individual asset captures
-    }
+    } catch {}
   });
-
   return { map: assetMap, dir: assetsDir };
 }
 
-// ─── HTML rewriting ───────────────────────────────────────────────────────────
+// ─── HTML rewriting ────────────────────────────────────────────────────────────
 
 function rewriteHtmlAssets(
   html: string,
   pageUrl: string,
-  pageOutputDir: string,
+  sessionId: string,
   assets: PageAssets,
   internalPageMap: Map<string, string>
 ): string {
   const $ = cheerio.load(html);
 
-  function localAssetSrc(src: string): string | null {
+  // Given a src attribute, return the API URL that serves the local copy
+  function localUrl(src: string | undefined): string | null {
+    if (!src || src.startsWith("data:") || src.startsWith("blob:")) return null;
     const full = normalizeUrl(src, pageUrl);
     if (!full) return null;
     const localPath = assets.map.get(full);
     if (!localPath) return null;
-    return path.relative(pageOutputDir, localPath).replace(/\\/g, "/");
+    return assetApiUrl(localPath, assets.dir, sessionId);
   }
 
   // <script src>
   $("script[src]").each((_, el) => {
-    const src = $(el).attr("src");
-    if (!src || src.startsWith("data:")) return;
-    const local = localAssetSrc(src);
-    if (local) $(el).attr("src", local);
+    const u = localUrl($(el).attr("src"));
+    if (u) $(el).attr("src", u);
   });
 
-  // <link href> — stylesheets, preload
+  // <link href>
   $("link[href]").each((_, el) => {
-    const href = $(el).attr("href");
-    if (!href || href.startsWith("data:")) return;
-    const local = localAssetSrc(href);
-    if (local) $(el).attr("href", local);
+    const u = localUrl($(el).attr("href"));
+    if (u) $(el).attr("href", u);
   });
 
   // <img src / srcset / data-src>
   $("img").each((_, el) => {
-    const src = $(el).attr("src");
-    if (src && !src.startsWith("data:")) {
-      const local = localAssetSrc(src);
-      if (local) $(el).attr("src", local);
-    }
+    const u = localUrl($(el).attr("src"));
+    if (u) $(el).attr("src", u);
     const srcset = $(el).attr("srcset");
     if (srcset) {
-      const rewritten = srcset
-        .split(",")
-        .map((part) => {
-          const [url, ...rest] = part.trim().split(/\s+/);
-          const local = localAssetSrc(url);
-          return local ? [local, ...rest].join(" ") : part;
-        })
-        .join(", ");
-      $(el).attr("srcset", rewritten);
+      const rw = srcset.split(",").map((part) => {
+        const [url, ...rest] = part.trim().split(/\s+/);
+        const lu = localUrl(url);
+        return lu ? [lu, ...rest].join(" ") : part;
+      }).join(", ");
+      $(el).attr("srcset", rw);
     }
-    ["data-src", "data-lazy-src", "data-original"].forEach((attr) => {
+    for (const attr of ["data-src", "data-lazy-src", "data-original"]) {
       const v = $(el).attr(attr);
-      if (v) {
-        const local = localAssetSrc(v);
-        if (local) $(el).attr(attr, local);
-      }
-    });
+      if (v) { const u2 = localUrl(v); if (u2) $(el).attr(attr, u2); }
+    }
   });
 
-  // <source src / srcset>
+  // <source src>
   $("source").each((_, el) => {
-    const src = $(el).attr("src");
-    if (src) {
-      const local = localAssetSrc(src);
-      if (local) $(el).attr("src", local);
-    }
+    const u = localUrl($(el).attr("src"));
+    if (u) $(el).attr("src", u);
   });
 
   // <video src / poster>
   $("video").each((_, el) => {
-    const src = $(el).attr("src");
-    if (src) {
-      const local = localAssetSrc(src);
-      if (local) $(el).attr("src", local);
-    }
-    const poster = $(el).attr("poster");
-    if (poster) {
-      const local = localAssetSrc(poster);
-      if (local) $(el).attr("poster", local);
-    }
+    const u = localUrl($(el).attr("src")); if (u) $(el).attr("src", u);
+    const p = localUrl($(el).attr("poster")); if (p) $(el).attr("poster", p);
   });
 
   // inline style url()
   $("[style]").each((_, el) => {
     let style = $(el).attr("style") || "";
-    style = style.replace(/url\(['"]?([^'")\s]+)['"]?\)/g, (match, rawUrl) => {
-      const local = localAssetSrc(rawUrl);
-      return local ? `url('${local}')` : match;
+    style = style.replace(/url\(['"]?([^'")\s]+)['"]?\)/g, (m, raw) => {
+      const u = localUrl(raw);
+      return u ? `url('${u}')` : m;
     });
     $(el).attr("style", style);
   });
 
-  // <style> tag contents — url()
+  // <style> tag url()
   $("style").each((_, el) => {
     let css = $(el).html() || "";
-    css = css.replace(/url\(['"]?([^'")\s]+)['"]?\)/g, (match, rawUrl) => {
-      const local = localAssetSrc(rawUrl);
-      return local ? `url('${local}')` : match;
+    css = css.replace(/url\(['"]?([^'")\s]+)['"]?\)/g, (m, raw) => {
+      const u = localUrl(raw);
+      return u ? `url('${u}')` : m;
     });
     $(el).html(css);
   });
 
-  // <a href> — rewrite internal page links
+  // <a href> internal pages
   $("a[href]").each((_, el) => {
     const href = $(el).attr("href");
     if (!href) return;
     const full = normalizeUrl(href, pageUrl);
     if (full && isSameDomain(full, pageUrl) && internalPageMap.has(full)) {
-      $(el).attr("href", internalPageMap.get(full)!);
+      $(el).attr("href", `/api/viewer/site/${sessionId}/${internalPageMap.get(full)!}`);
     }
   });
 
   return $.html();
 }
 
-// ─── SPA waiting ──────────────────────────────────────────────────────────────
+// ─── Screenshot overlay ────────────────────────────────────────────────────────
 
-async function waitForSpaReady(page: Page, extraDelay: number): Promise<void> {
-  try {
-    await page.waitForLoadState("networkidle", { timeout: 25000 });
-  } catch {
-    // networkidle timed out — proceed anyway
+function injectScreenshotOverlay(html: string, screenshotApiUrl: string, hasWebGL: boolean): string {
+  const overlay = `
+<div id="__crawl_overlay__" style="
+  position:fixed;top:0;left:0;width:100%;height:100%;
+  background:#0a0a0a;z-index:2147483647;
+  display:flex;flex-direction:column;overflow:hidden;
+  font-family:monospace;
+">
+  <div style="
+    position:absolute;top:0;left:0;right:0;
+    background:rgba(0,0,0,0.85);
+    padding:8px 16px;display:flex;align-items:center;gap:12px;
+    z-index:1;border-bottom:1px solid rgba(0,255,200,0.3);
+  ">
+    <span style="color:#00ffc8;font-size:11px;letter-spacing:1px;font-weight:bold;">
+      ◉ RENDERED SNAPSHOT${hasWebGL ? " · WebGL/3D" : ""}
+    </span>
+    <span style="color:rgba(255,255,255,0.4);font-size:11px;flex:1;">
+      Playwright Chromium — captured after full JS execution
+    </span>
+    <button
+      onclick="document.getElementById('__crawl_overlay__').remove();document.body.style.overflow='';"
+      style="
+        background:rgba(0,255,200,0.15);color:#00ffc8;
+        border:1px solid rgba(0,255,200,0.4);
+        padding:5px 14px;cursor:pointer;font-family:monospace;font-size:11px;
+        letter-spacing:1px;border-radius:3px;
+      "
+      title="Remove overlay and try to load the saved JS version">
+      ▶ TRY LIVE JS VERSION
+    </button>
+  </div>
+  <div style="flex:1;overflow:auto;padding-top:36px;">
+    <img src="${screenshotApiUrl}"
+      style="width:100%;display:block;max-width:100%;"
+      alt="Rendered page screenshot" />
+  </div>
+</div>`;
+
+  // Inject right after <body>
+  if (html.includes("<body")) {
+    return html.replace(/(<body[^>]*>)/i, `$1${overlay}`);
   }
+  return overlay + html;
+}
 
-  // Wait for DOM to stop mutating
+// ─── SPA wait ─────────────────────────────────────────────────────────────────
+
+async function waitForSpa(page: Page, extraDelay: number): Promise<void> {
+  try { await page.waitForLoadState("networkidle", { timeout: 25000 }); } catch {}
   try {
-    await page.waitForFunction(
-      () => {
-        return new Promise<boolean>((resolve) => {
-          let timer: ReturnType<typeof setTimeout>;
-          const observer = new MutationObserver(() => {
-            clearTimeout(timer);
-            timer = setTimeout(() => {
-              observer.disconnect();
-              resolve(true);
-            }, 600);
-          });
-          observer.observe(document.body, { childList: true, subtree: true, attributes: true });
-          timer = setTimeout(() => {
-            observer.disconnect();
-            resolve(true);
-          }, 2000);
-        });
-      },
-      { timeout: 10000 }
+    await page.waitForFunction(() =>
+      new Promise<boolean>((resolve) => {
+        let t: ReturnType<typeof setTimeout>;
+        const obs = new MutationObserver(() => { clearTimeout(t); t = setTimeout(() => { obs.disconnect(); resolve(true); }, 600); });
+        obs.observe(document.body, { childList: true, subtree: true, attributes: true });
+        t = setTimeout(() => { obs.disconnect(); resolve(true); }, 2500);
+      }), { timeout: 12000 }
     );
-  } catch {
-    // DOM stabilization timed out — proceed anyway
-  }
-
+  } catch {}
   await page.waitForTimeout(extraDelay);
 }
 
-// ─── Live DOM extraction ──────────────────────────────────────────────────────
+// ─── Live DOM extraction (links, images, routes) ───────────────────────────────
 
-interface LivePageData {
-  links: string[];
-  images: string[];
-  title: string;
-  hasCanvas: boolean;
-  hasWebGL: boolean;
-}
+interface LiveData { links: string[]; images: string[]; hasCanvas: boolean; hasWebGL: boolean; }
 
-async function extractLivePageData(page: Page, pageUrl: string, baseUrl: string): Promise<LivePageData> {
-  return page.evaluate(
-    ({ pageUrl, baseUrl }) => {
-      function resolve(href: string): string | null {
-        try {
-          if (!href || href.startsWith("data:") || href.startsWith("javascript:") || href.startsWith("blob:")) return null;
-          const u = new URL(href, pageUrl);
-          if (u.protocol !== "http:" && u.protocol !== "https:") return null;
-          u.hash = "";
-          return u.href;
-        } catch {
-          return null;
-        }
-      }
-      function sameDomain(url: string): boolean {
-        try { return new URL(url).hostname === new URL(baseUrl).hostname; } catch { return false; }
-      }
-
-      const links: string[] = [];
-      document.querySelectorAll("a[href]").forEach((el) => {
-        const href = (el as HTMLAnchorElement).href;
-        const full = resolve(href);
-        if (full && sameDomain(full)) links.push(full);
-      });
-
-      const images: string[] = [];
-      document.querySelectorAll("img").forEach((img: any) => {
-        [img.src, img.dataset["src"], img.dataset["lazySrc"]].forEach((s: string) => {
-          const full = resolve(s || "");
-          if (full) images.push(full);
-        });
-      });
-
-      const hasCanvas = document.querySelectorAll("canvas").length > 0;
-      let hasWebGL = false;
-      document.querySelectorAll("canvas").forEach((c: any) => {
-        try { if (c.getContext("webgl") || c.getContext("webgl2")) hasWebGL = true; } catch {}
-      });
-
-      return {
-        links: [...new Set(links)],
-        images: [...new Set(images)],
-        title: document.title,
-        hasCanvas,
-        hasWebGL,
-      };
-    },
-    { pageUrl, baseUrl }
-  );
-}
-
-// ─── Canvas snapshot injection ────────────────────────────────────────────────
-
-async function captureAndInjectCanvasSnapshots(
-  page: Page,
-  html: string,
-  outputDir: string,
-  screenshotsDir: string,
-  pageSlug: string
-): Promise<string> {
-  // Capture each canvas as a data URL from the page
-  const canvasDataUrls: string[] = await page.evaluate(() => {
-    const canvases = Array.from(document.querySelectorAll("canvas"));
-    return canvases.map((canvas: any) => {
+async function extractLiveData(page: Page, pageUrl: string, baseUrl: string): Promise<LiveData> {
+  return page.evaluate(({ pageUrl, baseUrl }) => {
+    function resolve(href: string): string | null {
       try {
-        const dataUrl = canvas.toDataURL("image/jpeg", 0.85);
-        return dataUrl && dataUrl.length > 100 ? dataUrl : "";
-      } catch {
-        return "";
-      }
+        if (!href || href.startsWith("data:") || href.startsWith("javascript:") || href.startsWith("blob:")) return null;
+        const u = new URL(href, pageUrl);
+        if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+        u.hash = "";
+        return u.href;
+      } catch { return null; }
+    }
+    function sameDomain(url: string): boolean {
+      try { return new URL(url).hostname === new URL(baseUrl).hostname; } catch { return false; }
+    }
+
+    const linkSet = new Set<string>();
+
+    // Standard <a> tags
+    document.querySelectorAll("a[href]").forEach((el: any) => {
+      const full = resolve(el.href);
+      if (full && sameDomain(full)) linkSet.add(full);
     });
-  }).catch(() => [] as string[]);
 
-  if (!canvasDataUrls.length) return html;
-
-  const $ = cheerio.load(html);
-  const canvasEls = $("canvas").toArray();
-
-  canvasDataUrls.forEach((dataUrl, i) => {
-    if (!dataUrl || dataUrl === "data:," || !canvasEls[i]) return;
+    // Next.js router data — extract known routes
     try {
-      const base64 = dataUrl.replace(/^data:image\/\w+;base64,/, "");
-      const buf = Buffer.from(base64, "base64");
-      const snapFilename = `canvas_${pageSlug}_${i}.jpg`;
-      const snapPath = path.join(screenshotsDir, snapFilename);
-      fs.writeFileSync(snapPath, buf);
-
-      const el = canvasEls[i];
-      const width = $(el).attr("width") || "100%";
-      const height = $(el).attr("height") || "auto";
-      const relPath = path.relative(outputDir, snapPath).replace(/\\/g, "/");
-
-      // Wrap canvas with an overlay image showing the snapshot
-      $(el).after(
-        `<img src="${relPath}" alt="Canvas snapshot" style="position:absolute;top:0;left:0;width:${width}px;height:${height}px;object-fit:cover;pointer-events:none;z-index:1;" />`
-      );
-      $(el).css("position", "relative");
-    } catch {}
-  });
-
-  return $.html();
-}
-
-// ─── Lazy-load scroll trigger ──────────────────────────────────────────────────
-
-async function triggerLazyLoad(page: Page): Promise<void> {
-  await page.evaluate(() => {
-    return new Promise<void>((resolve) => {
-      const totalHeight = Math.max(document.body.scrollHeight, document.documentElement.scrollHeight);
-      const step = 400;
-      let current = 0;
-      const timer = setInterval(() => {
-        window.scrollBy(0, step);
-        current += step;
-        if (current >= totalHeight) {
-          clearInterval(timer);
-          window.scrollTo(0, 0);
-          resolve();
+      const nd = (window as any).__NEXT_DATA__;
+      if (nd) {
+        // buildManifest pages list
+        const manifest = (window as any).__BUILD_MANIFEST || nd.buildManifest;
+        if (manifest && manifest.pages) {
+          Object.keys(manifest.pages).forEach((route) => {
+            if (route === "/_app" || route === "/_document" || route === "/_error" || route.includes("[")) return;
+            const full = resolve(route);
+            if (full && sameDomain(full)) linkSet.add(full);
+          });
         }
-      }, 60);
+        // Current page router routes from nextjs router
+        const router = (window as any).next?.router;
+        if (router && router.routes) {
+          Object.keys(router.routes).forEach((r) => {
+            const full = resolve(r);
+            if (full && sameDomain(full)) linkSet.add(full);
+          });
+        }
+      }
+    } catch {}
+
+    // Nuxt.js routes
+    try {
+      const nuxtRoutes = (window as any).__nuxt_routes__ || (window as any).$nuxt?.$router?.options?.routes;
+      if (nuxtRoutes) {
+        nuxtRoutes.forEach((r: any) => {
+          const full = resolve(r.path || r);
+          if (full && sameDomain(full)) linkSet.add(full);
+        });
+      }
+    } catch {}
+
+    // data-href attributes (some SPAs)
+    document.querySelectorAll("[data-href]").forEach((el: any) => {
+      const full = resolve(el.dataset.href);
+      if (full && sameDomain(full)) linkSet.add(full);
     });
-  }).catch(() => {});
-  await page.waitForTimeout(600);
+
+    const images: string[] = [];
+    document.querySelectorAll("img").forEach((img: any) => {
+      [img.src, img.dataset?.src].forEach((s: string) => {
+        const full = resolve(s || "");
+        if (full) images.push(full);
+      });
+    });
+
+    const hasCanvas = document.querySelectorAll("canvas").length > 0;
+    let hasWebGL = false;
+    document.querySelectorAll("canvas").forEach((c: any) => {
+      try { if (c.getContext("webgl") || c.getContext("webgl2")) hasWebGL = true; } catch {}
+    });
+
+    return { links: [...linkSet], images: [...new Set(images)], hasCanvas, hasWebGL };
+  }, { pageUrl, baseUrl });
 }
 
-// ─── Main crawl function ──────────────────────────────────────────────────────
+// ─── Scroll to trigger lazy load ──────────────────────────────────────────────
 
-export async function startCrawl(
-  sessionId: string,
-  startUrl: string,
-  maxDepth: number,
-  outputDir: string
-): Promise<void> {
+async function scrollToTriggerLazyLoad(page: Page): Promise<void> {
+  await page.evaluate(() => new Promise<void>((resolve) => {
+    const h = Math.max(document.body.scrollHeight, document.documentElement.scrollHeight);
+    let cur = 0;
+    const t = setInterval(() => {
+      window.scrollBy(0, 400);
+      cur += 400;
+      if (cur >= h) { clearInterval(t); window.scrollTo(0, 0); resolve(); }
+    }, 60);
+  })).catch(() => {});
+  await page.waitForTimeout(800);
+}
+
+// ─── Main crawl ────────────────────────────────────────────────────────────────
+
+export async function startCrawl(sessionId: string, startUrl: string, maxDepth: number, outputDir: string): Promise<void> {
   const session = sessions.get(sessionId);
   if (!session) return;
 
@@ -581,22 +478,15 @@ export async function startCrawl(
 
   try {
     addLog(session, "info", "Launching Chromium headless browser...");
-    const launchOptions: Parameters<typeof chromium.launch>[0] = {
+    const launchOpts: Parameters<typeof chromium.launch>[0] = {
       headless: true,
-      args: [
-        "--no-sandbox",
-        "--disable-setuid-sandbox",
-        "--disable-dev-shm-usage",
-        "--disable-gpu",
-        "--no-first-run",
-        "--no-zygote",
-      ],
+      args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", "--no-first-run"],
     };
     if (NIX_CHROMIUM_EXECUTABLE) {
       addLog(session, "info", `Using Chromium: ${NIX_CHROMIUM_EXECUTABLE}`);
-      launchOptions.executablePath = NIX_CHROMIUM_EXECUTABLE;
+      launchOpts.executablePath = NIX_CHROMIUM_EXECUTABLE;
     }
-    browser = await chromium.launch(launchOptions);
+    browser = await chromium.launch(launchOpts);
 
     context = await browser.newContext({
       userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -607,163 +497,136 @@ export async function startCrawl(
     });
 
     const visited = new Set<string>();
-    // internal page slug map for href rewriting: url -> relative .html filename
-    const internalPageMap = new Map<string, string>();
+    const internalPageMap = new Map<string, string>(); // url -> htmlFilename
     const queue: Array<{ url: string; depth: number }> = [{ url: startUrl, depth: 0 }];
 
     addLog(session, "info", `BFS crawl started: ${startUrl} (max depth: ${maxDepth})`, startUrl, 0);
 
     while (queue.length > 0 && !signal.aborted) {
-      const item = queue.shift()!;
-      const { url: currentUrl, depth } = item;
-
+      const { url: currentUrl, depth } = queue.shift()!;
       if (visited.has(currentUrl)) continue;
       if (depth > maxDepth) continue;
       visited.add(currentUrl);
 
-      addLog(session, "info", `[depth ${depth}/${maxDepth}] Navigating: ${currentUrl}`, currentUrl, depth);
+      addLog(session, "info", `[depth ${depth}/${maxDepth}] → ${currentUrl}`, currentUrl, depth);
 
       const pageSlug = sanitizeFilename(currentUrl);
       const htmlFilename = (pageSlug === "index" || !pageSlug) ? "index.html" : `${pageSlug}.html`;
       internalPageMap.set(currentUrl, htmlFilename);
 
       const pageEntry: PageEntry = {
-        url: currentUrl,
-        localPath: "",
-        screenshotPath: null,
-        depth,
-        links: [],
-        images: [],
-        assetsDownloaded: 0,
-        status: "success",
-        error: null,
+        url: currentUrl, localPath: "", screenshotPath: null,
+        depth, links: [], images: [], assetsDownloaded: 0,
+        status: "success", error: null,
       };
 
       try {
         const page = await context.newPage();
         page.setDefaultTimeout(45000);
 
-        // ── Asset interception (captures ALL network responses for this page) ──
+        // ── 1. Intercept all asset responses ──────────────────────────────────
         const pageAssets = await setupAssetInterception(page, assetsDir, signal);
 
-        // ── Phase 1: Navigate ──
-        addLog(session, "info", `Loading page...`, currentUrl, depth);
+        // ── 2. Navigate ───────────────────────────────────────────────────────
+        addLog(session, "info", "Loading page...", currentUrl, depth);
         try {
           await page.goto(currentUrl, { waitUntil: "domcontentloaded", timeout: 35000 });
-        } catch (navErr: any) {
-          addLog(session, "warn", `Navigation warning: ${navErr.message}`, currentUrl, depth);
+        } catch (e: any) {
+          addLog(session, "warn", `Navigation: ${e.message}`, currentUrl, depth);
         }
 
-        // ── Phase 2: Detect SPA ──
-        const hasSpaIndicators: boolean = await page.evaluate(() => {
-          return (
-            typeof (window as any).THREE !== "undefined" ||
-            typeof (window as any).React !== "undefined" ||
-            typeof (window as any).__nuxt !== "undefined" ||
-            typeof (window as any).__NEXT_DATA__ !== "undefined" ||
-            document.querySelector("canvas") !== null ||
-            document.querySelector("[data-reactroot]") !== null ||
-            document.querySelector("#__nuxt") !== null ||
-            document.querySelector("#__next") !== null
-          );
-        }).catch(() => false);
+        // ── 3. Detect SPA / WebGL ─────────────────────────────────────────────
+        const isSpa: boolean = await page.evaluate(() =>
+          typeof (window as any).THREE !== "undefined" ||
+          typeof (window as any).React !== "undefined" ||
+          typeof (window as any).__nuxt !== "undefined" ||
+          typeof (window as any).__NEXT_DATA__ !== "undefined" ||
+          document.querySelector("canvas") !== null ||
+          document.querySelector("#__nuxt") !== null ||
+          document.querySelector("#__next") !== null
+        ).catch(() => false);
 
-        const extraDelay = hasSpaIndicators ? 4000 : 1500;
-        if (hasSpaIndicators) {
-          addLog(session, "info", `SPA/canvas detected — extended stabilization (${extraDelay}ms)`, currentUrl, depth);
-        }
+        const extraDelay = isSpa ? 4000 : 1500;
+        if (isSpa) addLog(session, "info", `SPA/canvas detected — ${extraDelay}ms stabilization`, currentUrl, depth);
 
-        // ── Phase 3: Wait for SPA hydration ──
-        addLog(session, "info", `Waiting for hydration / networkidle...`, currentUrl, depth);
-        await waitForSpaReady(page, extraDelay);
+        // ── 4. Wait for full hydration ────────────────────────────────────────
+        addLog(session, "info", "Waiting for full JS execution & networkidle...", currentUrl, depth);
+        await waitForSpa(page, extraDelay);
 
-        // ── Phase 4: Scroll to trigger lazy load ──
-        await triggerLazyLoad(page);
-        // Wait a bit more for any assets triggered by scroll
-        await page.waitForTimeout(1000);
+        // ── 5. Scroll → trigger lazy loads ────────────────────────────────────
+        await scrollToTriggerLazyLoad(page);
+        await page.waitForTimeout(500); // Let more assets load after scroll
 
-        // ── Phase 5: Extract live DOM data ──
-        addLog(session, "info", `Extracting rendered DOM data...`, currentUrl, depth);
-        let liveData: LivePageData = { links: [], images: [], title: "", hasCanvas: false, hasWebGL: false };
+        // ── 6. Full-page screenshot (captures WebGL/canvas pixels) ────────────
+        const screenshotFilename = `${pageSlug || "index"}.jpg`;
+        const screenshotAbsPath = path.join(screenshotsDir, screenshotFilename);
+        let screenshotApiUrl = "";
         try {
-          liveData = await extractLivePageData(page, currentUrl, startUrl);
-        } catch {}
-
-        if (liveData.hasWebGL) addLog(session, "info", `WebGL detected`, currentUrl, depth);
-        if (liveData.hasCanvas) addLog(session, "info", `Canvas detected — capturing snapshots`, currentUrl, depth);
-
-        // ── Phase 6: Full-page screenshot ──
-        try {
-          const screenshotFilename = `${pageSlug}.jpg`;
-          const screenshotPath = path.join(screenshotsDir, screenshotFilename);
-          await page.screenshot({ path: screenshotPath, type: "jpeg", quality: 85, fullPage: false });
-          pageEntry.screenshotPath = path.join("screenshots", screenshotFilename);
-          addLog(session, "info", `Screenshot saved: ${screenshotFilename}`, currentUrl, depth);
-        } catch (ssErr: any) {
-          addLog(session, "warn", `Screenshot failed: ${ssErr.message}`, currentUrl, depth);
+          await page.screenshot({ path: screenshotAbsPath, type: "jpeg", quality: 90, fullPage: false });
+          const screenshotRelInSession = path.relative(outputDir, screenshotAbsPath).replace(/\\/g, "/");
+          screenshotApiUrl = `/api/viewer/site/${sessionId}/${screenshotRelInSession}`;
+          pageEntry.screenshotPath = screenshotRelInSession;
+          addLog(session, "info", `Screenshot saved (${screenshotFilename})`, currentUrl, depth);
+        } catch (e: any) {
+          addLog(session, "warn", `Screenshot failed: ${e.message}`, currentUrl, depth);
         }
 
-        // ── Phase 7: Get rendered HTML ──
-        let html = await page.content();
+        // ── 7. Extract from live rendered DOM ────────────────────────────────
+        addLog(session, "info", "Extracting live DOM: links, images, routes...", currentUrl, depth);
+        let liveData: LiveData = { links: [], images: [], hasCanvas: false, hasWebGL: false };
+        try { liveData = await extractLiveData(page, currentUrl, startUrl); } catch {}
 
-        // ── Phase 8: Canvas snapshot injection ──
-        if (liveData.hasCanvas) {
-          try {
-            html = await captureAndInjectCanvasSnapshots(page, html, outputDir, screenshotsDir, pageSlug);
-          } catch {}
-        }
+        if (liveData.hasWebGL) addLog(session, "info", "WebGL/3D detected", currentUrl, depth);
 
+        // ── 8. Get final rendered HTML ────────────────────────────────────────
+        const html = await page.content();
         await page.close();
 
-        // ── Phase 9: BFS — enqueue same-domain links ──
-        const pageLinks = liveData.links;
-        session.linksFound += pageLinks.length;
-        pageEntry.links = pageLinks;
+        // ── 9. BFS: enqueue same-domain links ─────────────────────────────────
+        session.linksFound += liveData.links.length;
+        pageEntry.links = liveData.links;
         pageEntry.images = liveData.images;
 
-        const assetsCount = pageAssets.map.size;
-        addLog(
-          session,
-          "info",
-          `Captured: ${pageLinks.length} links, ${liveData.images.length} images, ${assetsCount} assets intercepted`,
-          currentUrl,
-          depth
-        );
-
         if (depth < maxDepth) {
-          for (const link of pageLinks) {
+          for (const link of liveData.links) {
             if (!visited.has(link) && isSameDomain(link, startUrl)) {
               queue.push({ url: link, depth: depth + 1 });
             }
           }
         }
 
+        const capturedCount = pageAssets.map.size;
         session.imagesDownloaded += liveData.images.length;
-        pageEntry.assetsDownloaded = assetsCount;
+        pageEntry.assetsDownloaded = capturedCount;
 
-        // ── Phase 10: Rewrite HTML with local asset paths ──
-        const rewritten = rewriteHtmlAssets(html, currentUrl, outputDir, pageAssets, internalPageMap);
+        addLog(
+          session, "info",
+          `Live DOM: ${liveData.links.length} links, ${liveData.images.length} images | Network: ${capturedCount} assets captured`,
+          currentUrl, depth
+        );
+
+        // ── 10. Rewrite HTML — all asset URLs → absolute API paths ────────────
+        let finalHtml = rewriteHtmlAssets(html, currentUrl, sessionId, pageAssets, internalPageMap);
+
+        // ── 11. Inject screenshot overlay (shows the actual rendered result) ──
+        if (screenshotApiUrl) {
+          finalHtml = injectScreenshotOverlay(finalHtml, screenshotApiUrl, liveData.hasWebGL);
+          addLog(session, "info", "Injected screenshot overlay (shows rendered 3D/WebGL result)", currentUrl, depth);
+        }
 
         const htmlPath = path.join(outputDir, htmlFilename);
-        fs.writeFileSync(htmlPath, rewritten, "utf-8");
-
+        fs.writeFileSync(htmlPath, finalHtml, "utf-8");
         pageEntry.localPath = htmlFilename;
         session.pagesCrawled++;
-        addLog(
-          session,
-          "info",
-          `Saved: ${htmlFilename} (${Math.round(rewritten.length / 1024)}KB, ${assetsCount} assets)`,
-          currentUrl,
-          depth
-        );
+
+        addLog(session, "info", `✓ Saved: ${htmlFilename} (${Math.round(finalHtml.length / 1024)}KB, ${capturedCount} assets)`, currentUrl, depth);
       } catch (err: any) {
         pageEntry.status = "error";
         pageEntry.error = err.message;
-        addLog(session, "error", `Failed: ${err.message}`, currentUrl, depth);
+        addLog(session, "error", `✗ Failed: ${err.message}`, currentUrl, depth);
       }
 
       session.pages.push(pageEntry);
-
       fs.writeFileSync(
         path.join(outputDir, "links.json"),
         JSON.stringify({ sessionId, baseUrl: startUrl, crawledAt: new Date().toISOString(), pages: session.pages }, null, 2),
@@ -775,7 +638,7 @@ export async function startCrawl(
       addLog(session, "warn", "Crawl stopped by user");
       session.status = "stopped";
     } else {
-      addLog(session, "info", `Crawl complete — pages: ${session.pagesCrawled}, assets captured from ${assetsDir}`);
+      addLog(session, "info", `✓ Crawl complete — ${session.pagesCrawled} pages, ${session.imagesDownloaded} images`);
       session.status = "completed";
     }
   } catch (err: any) {
@@ -783,11 +646,9 @@ export async function startCrawl(
     session.status = "error";
     session.error = err.message;
   } finally {
-    try {
-      await context?.close();
-      await browser?.close();
-    } catch {}
+    try { await context?.close(); await browser?.close(); } catch {}
     session.completedAt = new Date().toISOString();
     abortControllers.delete(sessionId);
+    persistSessions();
   }
 }
