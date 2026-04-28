@@ -13,7 +13,6 @@ function findNixChromiumExecutable(): string | null {
   const candidates = [
     "/nix/store/97i48clxaw4l9g4klvfp3l6xks7zyl3v-playwright-chromium/chrome-linux/chrome",
     "/nix/store/12iaw5ng4xvxxffm381lgxlh1ysh0bl4-playwright-browsers/chromium-1134/chrome-linux/chrome",
-    "/nix/store/0n9rl5l9syy808xi9bk4f6dhnfrvhkww-playwright-browsers-chromium/chromium-1080/chrome-linux/chrome",
   ];
   for (const p of candidates) {
     if (fs.existsSync(p)) return p;
@@ -45,7 +44,7 @@ export interface CrawlSessionData {
   error: string | null; log: LogEntry[]; pages: PageEntry[];
 }
 
-// ─── Session store ─────────────────────────────────────────────────────────────
+// ─── Session store (persistent) ───────────────────────────────────────────────
 
 const CRAWLED_SITES_DIR = path.join(os.homedir(), "crawled-sites");
 const SESSIONS_INDEX_FILE = path.join(CRAWLED_SITES_DIR, "_sessions_index.json");
@@ -56,8 +55,7 @@ const abortControllers = new Map<string, AbortController>();
 function persistSessions() {
   try {
     fs.mkdirSync(CRAWLED_SITES_DIR, { recursive: true });
-    const data = Array.from(sessions.values());
-    fs.writeFileSync(SESSIONS_INDEX_FILE, JSON.stringify(data, null, 2), "utf-8");
+    fs.writeFileSync(SESSIONS_INDEX_FILE, JSON.stringify(Array.from(sessions.values()), null, 2), "utf-8");
   } catch {}
 }
 
@@ -66,7 +64,6 @@ function loadPersistedSessions() {
     if (!fs.existsSync(SESSIONS_INDEX_FILE)) return;
     const data: CrawlSessionData[] = JSON.parse(fs.readFileSync(SESSIONS_INDEX_FILE, "utf-8"));
     for (const s of data) {
-      // Mark any previously-running sessions as stopped (server was restarted)
       if (s.status === "running" || s.status === "pending") {
         s.status = "stopped";
         s.completedAt = s.completedAt ?? new Date().toISOString();
@@ -76,7 +73,6 @@ function loadPersistedSessions() {
   } catch {}
 }
 
-// Load persisted sessions on module init
 loadPersistedSessions();
 
 export function getSession(id: string) { return sessions.get(id); }
@@ -104,8 +100,8 @@ function addLog(session: CrawlSessionData, level: LogLevel, message: string, url
   const entry: LogEntry = { time: new Date().toISOString(), level, message, url: url ?? null, depth: depth ?? null };
   session.log.push(entry);
   level === "error"
-    ? logger.error({ sessionId: session.id, message, url, depth }, "crawler log")
-    : logger.info({ sessionId: session.id, message, url, depth }, "crawler log");
+    ? logger.error({ sessionId: session.id, message, url }, "crawler log")
+    : logger.info({ sessionId: session.id, message, url }, "crawler log");
 }
 
 // ─── URL utilities ─────────────────────────────────────────────────────────────
@@ -138,8 +134,8 @@ function isSameDomain(url: string, base: string): boolean {
 
 // ─── Asset interception ────────────────────────────────────────────────────────
 
-const ASSET_EXT = /\.(js|mjs|cjs|css|png|jpg|jpeg|gif|webp|svg|avif|woff|woff2|ttf|otf|eot|wasm|glb|gltf|bin|mp4|webm|ogg|mp3|json|ico)(\?.*)?$/i;
-const ASSET_CT = ["javascript", "ecmascript", "css", "image/", "font/", "application/font", "application/wasm", "model/gltf", "application/octet-stream"];
+const ASSET_EXT = /\.(js|mjs|cjs|css|png|jpg|jpeg|gif|webp|svg|avif|woff|woff2|ttf|otf|eot|wasm|glb|gltf|bin|mp4|webm|ogg|mp3|json|ico|ktx2|basis|exr|hdr|dds|3ds|fbx|obj|mtl)(\?.*)?$/i;
+const ASSET_CT = ["javascript", "ecmascript", "css", "image/", "font/", "application/font", "application/wasm", "model/", "application/octet-stream", "application/json"];
 
 function shouldCapture(url: string, ct: string): boolean {
   if (!url || url.startsWith("data:") || url.startsWith("blob:") || url.startsWith("chrome-extension:")) return false;
@@ -152,27 +148,21 @@ function urlToLocalPath(assetUrl: string, assetsDir: string): string {
     const u = new URL(assetUrl);
     let pathname = u.pathname.replace(/^\//, "");
     if (!pathname) pathname = "_root";
-    // include query hash for uniqueness if needed
-    const qhash = u.search ? "_" + Buffer.from(u.search).toString("base64").slice(0, 8) : "";
+    const qhash = u.search ? "_" + Buffer.from(u.search).toString("base64url").slice(0, 8) : "";
     return path.join(assetsDir, u.hostname, pathname + qhash);
   } catch { return path.join(assetsDir, "misc", Math.random().toString(36).slice(2)); }
 }
 
-// Build the API URL for serving a local asset file
-function assetApiUrl(localAbsPath: string, assetsDir: string, sessionId: string): string | null {
-  try {
-    // localAbsPath = {assetsDir}/{hostname}/path/to/file
-    // assetsDir   = {outputDir}/assets
-    // API base    = /api/viewer/site/{sessionId}/
-    const rel = path.relative(assetsDir, localAbsPath).replace(/\\/g, "/");
-    return `/api/viewer/site/${sessionId}/assets/${rel}`;
-  } catch { return null; }
+// Convert local absolute path to the viewer API URL
+function localPathToApiUrl(localAbsPath: string, assetsDir: string, sessionId: string): string {
+  const rel = path.relative(assetsDir, localAbsPath).replace(/\\/g, "/");
+  return `/api/viewer/site/${sessionId}/assets/${rel}`;
 }
 
-interface PageAssets { map: Map<string, string>; dir: string; } // absoluteUrl -> localAbsPath
+// Global map: absolute original URL → local abs path (accumulated across all pages in a crawl)
+type AssetMap = Map<string, string>;
 
-async function setupAssetInterception(page: Page, assetsDir: string, signal: AbortSignal): Promise<PageAssets> {
-  const assetMap = new Map<string, string>();
+async function setupAssetInterception(page: Page, assetsDir: string, globalMap: AssetMap, signal: AbortSignal): Promise<void> {
   page.on("response", async (response: Response) => {
     if (signal.aborted) return;
     try {
@@ -180,90 +170,234 @@ async function setupAssetInterception(page: Page, assetsDir: string, signal: Abo
       if (!url || url.startsWith("data:") || url.startsWith("blob:")) return;
       const ct = response.headers()["content-type"] || "";
       if (!shouldCapture(url, ct)) return;
-      const cl = parseInt(response.headers()["content-length"] || "0", 10);
-      if (cl > 80 * 1024 * 1024) return; // skip >80MB
+      if (globalMap.has(url)) return; // already captured
+
       const localPath = urlToLocalPath(url, assetsDir);
-      if (fs.existsSync(localPath)) { assetMap.set(url, localPath); return; }
+      if (fs.existsSync(localPath)) { globalMap.set(url, localPath); return; }
+
       const body = await response.body().catch(() => null);
       if (!body || body.length === 0) return;
+      if (body.length > 80 * 1024 * 1024) return; // skip >80MB
+
       fs.mkdirSync(path.dirname(localPath), { recursive: true });
       fs.writeFileSync(localPath, body);
-      assetMap.set(url, localPath);
+      globalMap.set(url, localPath);
     } catch {}
   });
-  return { map: assetMap, dir: assetsDir };
 }
 
-// ─── HTML rewriting ────────────────────────────────────────────────────────────
+// ─── Service Worker generation ─────────────────────────────────────────────────
+
+function generateServiceWorker(sessionId: string, globalMap: AssetMap, assetsDir: string, baseOrigin: string): string {
+  // Build exact URL map: originalAbsUrl → localApiUrl
+  const exactMap: Record<string, string> = {};
+  // Build path map: pathname → localApiUrl (for relative URL resolution)
+  const pathMap: Record<string, string> = {};
+
+  for (const [originalUrl, localAbsPath] of globalMap) {
+    const apiUrl = localPathToApiUrl(localAbsPath, assetsDir, sessionId);
+    exactMap[originalUrl] = apiUrl;
+    try {
+      const pathname = new URL(originalUrl).pathname;
+      // Only use path map for same-origin (target site) assets
+      if (new URL(originalUrl).origin === baseOrigin) {
+        pathMap[pathname] = apiUrl;
+      }
+    } catch {}
+  }
+
+  const exactMapJson = JSON.stringify(exactMap, null, 2);
+  const pathMapJson = JSON.stringify(pathMap, null, 2);
+
+  return `/* SCRAPE_TERM Service Worker — session ${sessionId} */
+'use strict';
+
+const SESSION_ID = ${JSON.stringify(sessionId)};
+const BASE_ORIGIN = ${JSON.stringify(baseOrigin)};
+
+// originalAbsoluteUrl → /api/viewer/site/.../assets/...
+const EXACT_MAP = ${exactMapJson};
+
+// pathname (for same-origin relative URLs) → /api/viewer/site/.../assets/...
+const PATH_MAP = ${pathMapJson};
+
+self.addEventListener('install', () => {
+  console.log('[SW] Installing — session ' + SESSION_ID);
+  self.skipWaiting();
+});
+
+self.addEventListener('activate', (event) => {
+  console.log('[SW] Active — intercepting all fetches for session ' + SESSION_ID);
+  event.waitUntil(clients.claim());
+});
+
+self.addEventListener('fetch', (event) => {
+  const requestUrl = event.request.url;
+  
+  // Skip our own viewer API requests (avoid infinite loop)
+  if (requestUrl.includes('/api/viewer/site/')) return;
+
+  // 1. Exact original URL match
+  const exactLocal = EXACT_MAP[requestUrl];
+  if (exactLocal) {
+    event.respondWith(serveLocal(exactLocal, requestUrl));
+    return;
+  }
+
+  // 2. Path-based match (handles relative fetches from the saved page)
+  try {
+    const parsedUrl = new URL(requestUrl);
+    const pathLocal = PATH_MAP[parsedUrl.pathname];
+    if (pathLocal) {
+      event.respondWith(serveLocal(pathLocal, requestUrl));
+      return;
+    }
+  } catch {}
+
+  // 3. Not in archive — pass through to network
+});
+
+async function serveLocal(localApiUrl, originalUrl) {
+  try {
+    const response = await fetch(localApiUrl, {
+      credentials: 'omit',
+      cache: 'no-cache',
+    });
+    if (!response.ok) throw new Error('Local fetch failed: ' + response.status);
+
+    // Clone and return with correct CORS headers so the page JS can use it
+    const headers = new Headers(response.headers);
+    headers.set('Access-Control-Allow-Origin', '*');
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+  } catch (err) {
+    console.warn('[SW] Failed to serve local: ' + originalUrl, err);
+    // Fallback: try original URL from network
+    return fetch(originalUrl).catch(() =>
+      new Response('Asset unavailable offline: ' + originalUrl, { status: 503 })
+    );
+  }
+}
+`;
+}
+
+// ─── SW registration injection ─────────────────────────────────────────────────
+
+function injectSwRegistration(html: string, sessionId: string): string {
+  const swUrl = `/api/viewer/site/${sessionId}/sw.js`;
+  const scope = `/api/viewer/site/${sessionId}/`;
+
+  const script = `<script>
+(function() {
+  if (!('serviceWorker' in navigator)) {
+    console.warn('[CrawlViewer] Service workers not supported');
+    return;
+  }
+  navigator.serviceWorker.register(${JSON.stringify(swUrl)}, {
+    scope: ${JSON.stringify(scope)},
+  }).then(function(reg) {
+    console.log('[CrawlViewer] SW registered, scope:', reg.scope);
+    var sw = reg.installing || reg.waiting;
+    if (sw) {
+      // First visit: SW just installed — reload so it takes control
+      sw.addEventListener('statechange', function() {
+        if (this.state === 'activated') {
+          console.log('[CrawlViewer] SW activated — reloading for full offline support');
+          window.location.reload();
+        }
+      });
+    } else {
+      console.log('[CrawlViewer] SW already active — assets served locally');
+    }
+  }).catch(function(err) {
+    console.warn('[CrawlViewer] SW registration failed:', err);
+  });
+})();
+</script>`;
+
+  // Inject right before </head>
+  if (html.includes("</head>")) {
+    return html.replace("</head>", `${script}\n</head>`);
+  }
+  // Fallback: inject at top of <body>
+  if (html.includes("<body")) {
+    return html.replace(/(<body[^>]*>)/i, `$1\n${script}`);
+  }
+  return script + "\n" + html;
+}
+
+// ─── HTML rewriting (static assets → local API paths) ─────────────────────────
 
 function rewriteHtmlAssets(
   html: string,
   pageUrl: string,
   sessionId: string,
-  assets: PageAssets,
+  globalMap: AssetMap,
+  assetsDir: string,
   internalPageMap: Map<string, string>
 ): string {
   const $ = cheerio.load(html);
 
-  // Given a src attribute, return the API URL that serves the local copy
-  function localUrl(src: string | undefined): string | null {
+  function localApiUrl(src: string | undefined): string | null {
     if (!src || src.startsWith("data:") || src.startsWith("blob:")) return null;
     const full = normalizeUrl(src, pageUrl);
     if (!full) return null;
-    const localPath = assets.map.get(full);
+    const localPath = globalMap.get(full);
     if (!localPath) return null;
-    return assetApiUrl(localPath, assets.dir, sessionId);
+    return localPathToApiUrl(localPath, assetsDir, sessionId);
   }
 
   // <script src>
   $("script[src]").each((_, el) => {
-    const u = localUrl($(el).attr("src"));
+    const u = localApiUrl($(el).attr("src"));
     if (u) $(el).attr("src", u);
   });
 
   // <link href>
   $("link[href]").each((_, el) => {
-    const u = localUrl($(el).attr("href"));
+    const u = localApiUrl($(el).attr("href"));
     if (u) $(el).attr("href", u);
   });
 
   // <img src / srcset / data-src>
   $("img").each((_, el) => {
-    const u = localUrl($(el).attr("src"));
+    const u = localApiUrl($(el).attr("src"));
     if (u) $(el).attr("src", u);
     const srcset = $(el).attr("srcset");
     if (srcset) {
       const rw = srcset.split(",").map((part) => {
         const [url, ...rest] = part.trim().split(/\s+/);
-        const lu = localUrl(url);
+        const lu = localApiUrl(url);
         return lu ? [lu, ...rest].join(" ") : part;
       }).join(", ");
       $(el).attr("srcset", rw);
     }
     for (const attr of ["data-src", "data-lazy-src", "data-original"]) {
       const v = $(el).attr(attr);
-      if (v) { const u2 = localUrl(v); if (u2) $(el).attr(attr, u2); }
+      if (v) { const u2 = localApiUrl(v); if (u2) $(el).attr(attr, u2); }
     }
   });
 
   // <source src>
   $("source").each((_, el) => {
-    const u = localUrl($(el).attr("src"));
+    const u = localApiUrl($(el).attr("src"));
     if (u) $(el).attr("src", u);
   });
 
   // <video src / poster>
   $("video").each((_, el) => {
-    const u = localUrl($(el).attr("src")); if (u) $(el).attr("src", u);
-    const p = localUrl($(el).attr("poster")); if (p) $(el).attr("poster", p);
+    const u = localApiUrl($(el).attr("src")); if (u) $(el).attr("src", u);
+    const p = localApiUrl($(el).attr("poster")); if (p) $(el).attr("poster", p);
   });
 
   // inline style url()
   $("[style]").each((_, el) => {
     let style = $(el).attr("style") || "";
     style = style.replace(/url\(['"]?([^'")\s]+)['"]?\)/g, (m, raw) => {
-      const u = localUrl(raw);
-      return u ? `url('${u}')` : m;
+      const u = localApiUrl(raw); return u ? `url('${u}')` : m;
     });
     $(el).attr("style", style);
   });
@@ -272,13 +406,12 @@ function rewriteHtmlAssets(
   $("style").each((_, el) => {
     let css = $(el).html() || "";
     css = css.replace(/url\(['"]?([^'")\s]+)['"]?\)/g, (m, raw) => {
-      const u = localUrl(raw);
-      return u ? `url('${u}')` : m;
+      const u = localApiUrl(raw); return u ? `url('${u}')` : m;
     });
     $(el).html(css);
   });
 
-  // <a href> internal pages
+  // <a href> → internal pages
   $("a[href]").each((_, el) => {
     const href = $(el).attr("href");
     if (!href) return;
@@ -289,54 +422,6 @@ function rewriteHtmlAssets(
   });
 
   return $.html();
-}
-
-// ─── Screenshot overlay ────────────────────────────────────────────────────────
-
-function injectScreenshotOverlay(html: string, screenshotApiUrl: string, hasWebGL: boolean): string {
-  const overlay = `
-<div id="__crawl_overlay__" style="
-  position:fixed;top:0;left:0;width:100%;height:100%;
-  background:#0a0a0a;z-index:2147483647;
-  display:flex;flex-direction:column;overflow:hidden;
-  font-family:monospace;
-">
-  <div style="
-    position:absolute;top:0;left:0;right:0;
-    background:rgba(0,0,0,0.85);
-    padding:8px 16px;display:flex;align-items:center;gap:12px;
-    z-index:1;border-bottom:1px solid rgba(0,255,200,0.3);
-  ">
-    <span style="color:#00ffc8;font-size:11px;letter-spacing:1px;font-weight:bold;">
-      ◉ RENDERED SNAPSHOT${hasWebGL ? " · WebGL/3D" : ""}
-    </span>
-    <span style="color:rgba(255,255,255,0.4);font-size:11px;flex:1;">
-      Playwright Chromium — captured after full JS execution
-    </span>
-    <button
-      onclick="document.getElementById('__crawl_overlay__').remove();document.body.style.overflow='';"
-      style="
-        background:rgba(0,255,200,0.15);color:#00ffc8;
-        border:1px solid rgba(0,255,200,0.4);
-        padding:5px 14px;cursor:pointer;font-family:monospace;font-size:11px;
-        letter-spacing:1px;border-radius:3px;
-      "
-      title="Remove overlay and try to load the saved JS version">
-      ▶ TRY LIVE JS VERSION
-    </button>
-  </div>
-  <div style="flex:1;overflow:auto;padding-top:36px;">
-    <img src="${screenshotApiUrl}"
-      style="width:100%;display:block;max-width:100%;"
-      alt="Rendered page screenshot" />
-  </div>
-</div>`;
-
-  // Inject right after <body>
-  if (html.includes("<body")) {
-    return html.replace(/(<body[^>]*>)/i, `$1${overlay}`);
-  }
-  return overlay + html;
 }
 
 // ─── SPA wait ─────────────────────────────────────────────────────────────────
@@ -356,7 +441,7 @@ async function waitForSpa(page: Page, extraDelay: number): Promise<void> {
   await page.waitForTimeout(extraDelay);
 }
 
-// ─── Live DOM extraction (links, images, routes) ───────────────────────────────
+// ─── Live DOM extraction ───────────────────────────────────────────────────────
 
 interface LiveData { links: string[]; images: string[]; hasCanvas: boolean; hasWebGL: boolean; }
 
@@ -377,59 +462,39 @@ async function extractLiveData(page: Page, pageUrl: string, baseUrl: string): Pr
 
     const linkSet = new Set<string>();
 
-    // Standard <a> tags
     document.querySelectorAll("a[href]").forEach((el: any) => {
-      const full = resolve(el.href);
+      const full = resolve(el.href || el.getAttribute("href") || "");
       if (full && sameDomain(full)) linkSet.add(full);
     });
 
-    // Next.js router data — extract known routes
+    // Next.js router / build manifest
     try {
       const nd = (window as any).__NEXT_DATA__;
       if (nd) {
-        // buildManifest pages list
         const manifest = (window as any).__BUILD_MANIFEST || nd.buildManifest;
-        if (manifest && manifest.pages) {
+        if (manifest?.pages) {
           Object.keys(manifest.pages).forEach((route) => {
-            if (route === "/_app" || route === "/_document" || route === "/_error" || route.includes("[")) return;
+            if (route.startsWith("/_") || route.includes("[")) return;
             const full = resolve(route);
             if (full && sameDomain(full)) linkSet.add(full);
           });
         }
-        // Current page router routes from nextjs router
-        const router = (window as any).next?.router;
-        if (router && router.routes) {
-          Object.keys(router.routes).forEach((r) => {
-            const full = resolve(r);
-            if (full && sameDomain(full)) linkSet.add(full);
-          });
-        }
       }
     } catch {}
 
-    // Nuxt.js routes
+    // Nuxt routes
     try {
-      const nuxtRoutes = (window as any).__nuxt_routes__ || (window as any).$nuxt?.$router?.options?.routes;
-      if (nuxtRoutes) {
-        nuxtRoutes.forEach((r: any) => {
-          const full = resolve(r.path || r);
-          if (full && sameDomain(full)) linkSet.add(full);
-        });
-      }
+      const nr = (window as any).__nuxt_routes__ || (window as any).$nuxt?.$router?.options?.routes;
+      if (nr) nr.forEach((r: any) => {
+        const full = resolve(r.path || r);
+        if (full && sameDomain(full)) linkSet.add(full);
+      });
     } catch {}
-
-    // data-href attributes (some SPAs)
-    document.querySelectorAll("[data-href]").forEach((el: any) => {
-      const full = resolve(el.dataset.href);
-      if (full && sameDomain(full)) linkSet.add(full);
-    });
 
     const images: string[] = [];
     document.querySelectorAll("img").forEach((img: any) => {
-      [img.src, img.dataset?.src].forEach((s: string) => {
-        const full = resolve(s || "");
-        if (full) images.push(full);
-      });
+      const full = resolve(img.src || "");
+      if (full) images.push(full);
     });
 
     const hasCanvas = document.querySelectorAll("canvas").length > 0;
@@ -444,7 +509,7 @@ async function extractLiveData(page: Page, pageUrl: string, baseUrl: string): Pr
 
 // ─── Scroll to trigger lazy load ──────────────────────────────────────────────
 
-async function scrollToTriggerLazyLoad(page: Page): Promise<void> {
+async function scrollAndWait(page: Page): Promise<void> {
   await page.evaluate(() => new Promise<void>((resolve) => {
     const h = Math.max(document.body.scrollHeight, document.documentElement.scrollHeight);
     let cur = 0;
@@ -454,7 +519,7 @@ async function scrollToTriggerLazyLoad(page: Page): Promise<void> {
       if (cur >= h) { clearInterval(t); window.scrollTo(0, 0); resolve(); }
     }, 60);
   })).catch(() => {});
-  await page.waitForTimeout(800);
+  await page.waitForTimeout(1000);
 }
 
 // ─── Main crawl ────────────────────────────────────────────────────────────────
@@ -472,6 +537,11 @@ export async function startCrawl(sessionId: string, startUrl: string, maxDepth: 
   fs.mkdirSync(outputDir, { recursive: true });
   fs.mkdirSync(screenshotsDir, { recursive: true });
   fs.mkdirSync(assetsDir, { recursive: true });
+
+  // Global asset map: accumulated across ALL pages in this session
+  const globalAssetMap: AssetMap = new Map();
+
+  const baseOrigin = (() => { try { return new URL(startUrl).origin; } catch { return ""; } })();
 
   let browser: Browser | null = null;
   let context: BrowserContext | null = null;
@@ -497,7 +567,7 @@ export async function startCrawl(sessionId: string, startUrl: string, maxDepth: 
     });
 
     const visited = new Set<string>();
-    const internalPageMap = new Map<string, string>(); // url -> htmlFilename
+    const internalPageMap = new Map<string, string>(); // url → htmlFilename
     const queue: Array<{ url: string; depth: number }> = [{ url: startUrl, depth: 0 }];
 
     addLog(session, "info", `BFS crawl started: ${startUrl} (max depth: ${maxDepth})`, startUrl, 0);
@@ -524,15 +594,15 @@ export async function startCrawl(sessionId: string, startUrl: string, maxDepth: 
         const page = await context.newPage();
         page.setDefaultTimeout(45000);
 
-        // ── 1. Intercept all asset responses ──────────────────────────────────
-        const pageAssets = await setupAssetInterception(page, assetsDir, signal);
+        // ── 1. Hook asset interception BEFORE navigation ───────────────────────
+        await setupAssetInterception(page, assetsDir, globalAssetMap, signal);
 
         // ── 2. Navigate ───────────────────────────────────────────────────────
         addLog(session, "info", "Loading page...", currentUrl, depth);
         try {
           await page.goto(currentUrl, { waitUntil: "domcontentloaded", timeout: 35000 });
         } catch (e: any) {
-          addLog(session, "warn", `Navigation: ${e.message}`, currentUrl, depth);
+          addLog(session, "warn", `Navigation partial: ${e.message}`, currentUrl, depth);
         }
 
         // ── 3. Detect SPA / WebGL ─────────────────────────────────────────────
@@ -546,43 +616,38 @@ export async function startCrawl(sessionId: string, startUrl: string, maxDepth: 
           document.querySelector("#__next") !== null
         ).catch(() => false);
 
-        const extraDelay = isSpa ? 4000 : 1500;
+        const extraDelay = isSpa ? 5000 : 1500;
         if (isSpa) addLog(session, "info", `SPA/canvas detected — ${extraDelay}ms stabilization`, currentUrl, depth);
 
-        // ── 4. Wait for full hydration ────────────────────────────────────────
+        // ── 4. Wait for hydration + networkidle ───────────────────────────────
         addLog(session, "info", "Waiting for full JS execution & networkidle...", currentUrl, depth);
         await waitForSpa(page, extraDelay);
 
-        // ── 5. Scroll → trigger lazy loads ────────────────────────────────────
-        await scrollToTriggerLazyLoad(page);
-        await page.waitForTimeout(500); // Let more assets load after scroll
+        // ── 5. Scroll to trigger lazy-loaded assets ───────────────────────────
+        await scrollAndWait(page);
 
-        // ── 6. Full-page screenshot (captures WebGL/canvas pixels) ────────────
+        // ── 6. Full-page screenshot (preserves WebGL visual as reference) ─────
         const screenshotFilename = `${pageSlug || "index"}.jpg`;
         const screenshotAbsPath = path.join(screenshotsDir, screenshotFilename);
-        let screenshotApiUrl = "";
         try {
           await page.screenshot({ path: screenshotAbsPath, type: "jpeg", quality: 90, fullPage: false });
-          const screenshotRelInSession = path.relative(outputDir, screenshotAbsPath).replace(/\\/g, "/");
-          screenshotApiUrl = `/api/viewer/site/${sessionId}/${screenshotRelInSession}`;
-          pageEntry.screenshotPath = screenshotRelInSession;
-          addLog(session, "info", `Screenshot saved (${screenshotFilename})`, currentUrl, depth);
+          pageEntry.screenshotPath = path.relative(outputDir, screenshotAbsPath).replace(/\\/g, "/");
+          addLog(session, "info", `Screenshot saved: ${screenshotFilename}`, currentUrl, depth);
         } catch (e: any) {
           addLog(session, "warn", `Screenshot failed: ${e.message}`, currentUrl, depth);
         }
 
-        // ── 7. Extract from live rendered DOM ────────────────────────────────
-        addLog(session, "info", "Extracting live DOM: links, images, routes...", currentUrl, depth);
+        // ── 7. Extract live DOM: links, images, routes ────────────────────────
         let liveData: LiveData = { links: [], images: [], hasCanvas: false, hasWebGL: false };
         try { liveData = await extractLiveData(page, currentUrl, startUrl); } catch {}
 
         if (liveData.hasWebGL) addLog(session, "info", "WebGL/3D detected", currentUrl, depth);
 
-        // ── 8. Get final rendered HTML ────────────────────────────────────────
+        // ── 8. Get final rendered HTML from browser ───────────────────────────
         const html = await page.content();
         await page.close();
 
-        // ── 9. BFS: enqueue same-domain links ─────────────────────────────────
+        // ── 9. BFS enqueue ────────────────────────────────────────────────────
         session.linksFound += liveData.links.length;
         pageEntry.links = liveData.links;
         pageEntry.images = liveData.images;
@@ -595,35 +660,35 @@ export async function startCrawl(sessionId: string, startUrl: string, maxDepth: 
           }
         }
 
-        const capturedCount = pageAssets.map.size;
+        const capturedCount = globalAssetMap.size;
         session.imagesDownloaded += liveData.images.length;
         pageEntry.assetsDownloaded = capturedCount;
 
         addLog(
           session, "info",
-          `Live DOM: ${liveData.links.length} links, ${liveData.images.length} images | Network: ${capturedCount} assets captured`,
+          `Captured: ${liveData.links.length} links, ${liveData.images.length} images, ${capturedCount} assets intercepted`,
           currentUrl, depth
         );
 
-        // ── 10. Rewrite HTML — all asset URLs → absolute API paths ────────────
-        let finalHtml = rewriteHtmlAssets(html, currentUrl, sessionId, pageAssets, internalPageMap);
+        // ── 10. Rewrite HTML: static asset URLs → local API paths ─────────────
+        // This ensures <script>, <link>, <img> etc load from local on first visit
+        let finalHtml = rewriteHtmlAssets(html, currentUrl, sessionId, globalAssetMap, assetsDir, internalPageMap);
 
-        // ── 11. Inject screenshot overlay (shows the actual rendered result) ──
-        if (screenshotApiUrl) {
-          finalHtml = injectScreenshotOverlay(finalHtml, screenshotApiUrl, liveData.hasWebGL);
-          addLog(session, "info", "Injected screenshot overlay (shows rendered 3D/WebGL result)", currentUrl, depth);
-        }
+        // ── 11. Inject Service Worker registration ────────────────────────────
+        // SW intercepts ALL runtime fetch() calls (Three.js textures, API calls, etc.)
+        // and serves them from locally saved files — WebGL scene actually runs offline
+        finalHtml = injectSwRegistration(finalHtml, sessionId);
 
         const htmlPath = path.join(outputDir, htmlFilename);
         fs.writeFileSync(htmlPath, finalHtml, "utf-8");
         pageEntry.localPath = htmlFilename;
         session.pagesCrawled++;
 
-        addLog(session, "info", `✓ Saved: ${htmlFilename} (${Math.round(finalHtml.length / 1024)}KB, ${capturedCount} assets)`, currentUrl, depth);
+        addLog(session, "info", `Saved: ${htmlFilename} (${Math.round(finalHtml.length / 1024)}KB, ${capturedCount} assets)`, currentUrl, depth);
       } catch (err: any) {
         pageEntry.status = "error";
         pageEntry.error = err.message;
-        addLog(session, "error", `✗ Failed: ${err.message}`, currentUrl, depth);
+        addLog(session, "error", `Failed: ${err.message}`, currentUrl, depth);
       }
 
       session.pages.push(pageEntry);
@@ -634,11 +699,21 @@ export async function startCrawl(sessionId: string, startUrl: string, maxDepth: 
       );
     }
 
+    // ── 12. Generate Service Worker with COMPLETE asset map ───────────────────
+    // After all pages crawled, we have the full globalAssetMap — generate sw.js
+    const swContent = generateServiceWorker(sessionId, globalAssetMap, assetsDir, baseOrigin);
+    const swPath = path.join(outputDir, "sw.js");
+    fs.writeFileSync(swPath, swContent, "utf-8");
+
+    const swSize = Math.round(swContent.length / 1024);
+    addLog(session, "info", `Service Worker generated: sw.js (${swSize}KB, ${globalAssetMap.size} assets in cache map)`);
+
     if (signal.aborted) {
       addLog(session, "warn", "Crawl stopped by user");
       session.status = "stopped";
     } else {
-      addLog(session, "info", `✓ Crawl complete — ${session.pagesCrawled} pages, ${session.imagesDownloaded} images`);
+      addLog(session, "info", `Crawl complete — ${session.pagesCrawled} pages, ${globalAssetMap.size} total assets saved`);
+      addLog(session, "info", "Opening the saved site will run JS/Three.js/WebGL locally via Service Worker");
       session.status = "completed";
     }
   } catch (err: any) {

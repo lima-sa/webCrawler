@@ -2,7 +2,7 @@
 
 ## Что это
 
-Полноценный веб-краулер с настоящей браузерной эмуляцией. Запускает реальный Chromium headless, полностью выполняет JavaScript (React/Vue/Nuxt/Next.js, Three.js, WebGL), ждёт стабилизации DOM, захватывает **скриншот отрендеренной страницы** (включая WebGL/3D-контент), сохраняет все ресурсы (JS/CSS/шрифты/текстуры/WebAssembly) и встраивает снимок прямо в сохранённый HTML — так WebGL-сцена видна сразу, без запуска JS.
+Полноценный веб-краулер с настоящим автономным воспроизведением сайтов. Запускает реальный Chromium, перехватывает ВСЕ сетевые запросы браузера, сохраняет каждый ресурс (JS, CSS, шрифты, WebGL-текстуры, аудио, 3D-модели), генерирует **Service Worker** с картой из 100+ ресурсов — и при открытии сохранённой страницы Three.js/WebGL **реально запускается** с локальными ресурсами.
 
 ---
 
@@ -12,31 +12,73 @@
 - **Backend**: Express 5 + TypeScript (Node.js)
 - **Браузер**: Playwright + Chromium headless (Nix-путь в Replit)
 - **Перехват ресурсов**: `page.on("response")` — захватывает ВСЕ сетевые ответы браузера
+- **Оффлайн-воспроизведение**: Service Worker с точной картой всех URL → локальных файлов
 - **Парсинг / перезапись HTML**: Cheerio + `page.evaluate()` на живом DOM
-- **Хранение**: файловая система + сессионный индекс (`_sessions_index.json`, персистентный)
+- **Хранение**: файловая система + персистентный индекс (`_sessions_index.json`)
 - **Просмотр**: встроенный статический сервер `/api/viewer/site/:sessionId`
 
 ---
 
-## Архитектура краулера (11 фаз)
-
-Каждая страница проходит через детерминированный конвейер:
+## Архитектура (12 фаз)
 
 | Фаза | Что происходит |
 |------|---------------|
-| 1 | **Перехват ресурсов** `page.on("response")` — записываем все JS/CSS/шрифты/текстуры |
+| 1 | **Перехват** `page.on("response")` — слушаем все сетевые ответы ДО навигации |
 | 2 | **Навигация**: `page.goto(url, { waitUntil: "domcontentloaded" })` |
-| 3 | **Определение SPA**: `window.THREE`, `window.React`, `#__next`, `#__nuxt`, `<canvas>` |
-| 4 | **Ожидание гидратации**: `networkidle` + `MutationObserver` DOM-settle (до 12s) |
-| 5 | **Lazy-load прокрутка**: имитация скролла → тригер отложенного контента |
-| 6 | **Скриншот** (`page.screenshot()`) — захватывает WebGL-пиксели из GPU-буфера |
-| 7 | **Экстракция из живого DOM** (`page.evaluate()`): ссылки, Next.js/Nuxt роуты |
-| 8 | **`page.content()`** — финальный rendered HTML (включая `<style>` от CSS-in-JS) |
-| 9 | **BFS**: ссылки того же домена добавляются в очередь (с учётом Next.js-роутов) |
-| 10 | **Перезапись URL** → абсолютные API-пути `/api/viewer/site/{id}/assets/…` |
-| 11 | **Инъекция скриншот-оверлея** — в `<body>` вставляется поверх-экран с реальным рендером |
+| 3 | **Определение SPA**: `window.THREE`, `window.React`, `#__next`, `<canvas>` и др. |
+| 4 | **Ожидание гидратации**: `networkidle` + `MutationObserver` DOM-settle |
+| 5 | **Lazy-load прокрутка**: скролл страницы → тригер отложенных ресурсов |
+| 6 | **Скриншот** — сохраняем визуальный снимок (в т.ч. WebGL) как референс |
+| 7 | **Экстракция из живого DOM**: ссылки, Next.js/Nuxt роуты, изображения |
+| 8 | **`page.content()`** — финальный rendered HTML (включая CSS-in-JS стили) |
+| 9 | **BFS**: ссылки того же домена добавляются в очередь |
+| 10 | **Перезапись статических URL** → абсолютные `/api/viewer/site/{id}/assets/...` |
+| 11 | **Инъекция регистрации SW** → `<script>navigator.serviceWorker.register(...)</script>` |
+| 12 | **Генерация `sw.js`** со всей картой: `originalUrl → localApiUrl` для каждого ресурса |
 
-**Ключевое отличие**: в итоговом HTML скриншот показывается **поверх всей страницы** — пользователь сразу видит WebGL/3D, без запуска JS. Кнопка «TRY LIVE JS VERSION» убирает оверлей, открывая сохранённые ресурсы.
+---
+
+## Как работает оффлайн-воспроизведение
+
+### Что перехватывается
+
+`page.on("response")` захватывает абсолютно всё, что загружает браузер:
+- JavaScript-бандлы (Three.js, React, анимации)
+- CSS (включая CSS-in-JS, Astro-сборки)
+- Шрифты (.woff2, .otf) — например, `Aeonik-Medium.woff2`
+- WebGL-текстуры (.webp, .ktx2, .basis, .exr, .hdr, .dds)
+- 3D-модели (.glb, .gltf, .bin)
+- Аудио (.ogg, .mp3) — фоновая музыка 3D-сцен
+- API-ответы (JSON, Vimeo oEmbed и т.д.)
+- Ресурсы с других доменов (lusion.dev, googletagmanager.com, CDN)
+
+### Что делает Service Worker
+
+```javascript
+// sw.js генерируется с точной картой всех перехваченных URL
+const EXACT_MAP = {
+  "https://lusion.co/_astro/about.CNa9RfUh.css": "/api/viewer/site/{id}/assets/...",
+  "https://lusion.dev/assets/audios/cinematic_0.ogg": "/api/viewer/site/{id}/assets/...",
+  "https://lusion.dev/assets/projects/oryzo_ai/home.webp": "/api/viewer/site/{id}/assets/...",
+  // ... все 105 ресурсов
+};
+
+self.addEventListener('fetch', (event) => {
+  // SW перехватывает ЛЮБОЙ fetch от страницы
+  const local = EXACT_MAP[event.request.url];
+  if (local) event.respondWith(fetch(local)); // отдаём локальный файл
+  // иначе — пропускаем в сеть
+});
+```
+
+### Поток воспроизведения
+
+1. Открыть `/api/viewer/site/{sessionId}/index.html`
+2. Браузер загружает HTML → статические ресурсы из локальных API-путей (перезаписаны)
+3. SW регистрируется → страница автоматически перезагружается
+4. Three.js инициализируется, делает `fetch("https://lusion.dev/assets/...")`
+5. **SW перехватывает** → возвращает локальный файл из `/api/viewer/site/.../assets/lusion.dev/...`
+6. WebGL-контекст создаётся → шейдеры компилируются → 3D-сцена **реально рендерится**
 
 ---
 
@@ -69,14 +111,13 @@ cd artifacts/crawler-ui && pnpm run dev
 
 ### 2. Наблюдение в реальном времени
 
-- Живой лог в терминальном стиле (автопрокрутка)
-- Видны ключевые фазы: SPA-детекция, WebGL-детекция, скриншот, перехват N ресурсов
+- Живой лог: видны все фазы, кол-во перехваченных ресурсов, генерация SW
+- Ключевые события: `SPA detected`, `WebGL/3D detected`, `105 assets intercepted`, `sw.js generated`
 
 ### 3. Просмотр результатов
 
-- **PAGES CRAWLED** — таблица со статусом, глубиной, кол-вом ссылок, ресурсов + кнопка открытия
-- **SCREENSHOTS** — галерея скриншотов отрендеренных страниц
-- **Кнопка Open** → сохранённая страница открывается с **screenshot overlay** поверх
+- **PAGES CRAWLED → Open** — открыть сохранённую страницу (SW запустит Three.js локально)
+- **SCREENSHOTS** — галерея скриншотов из Playwright (референс реального рендера)
 
 ---
 
@@ -84,68 +125,50 @@ cd artifacts/crawler-ui && pnpm run dev
 
 ```
 ~/crawled-sites/
-├── _sessions_index.json          # Персистентный индекс всех сессий (переживает рестарт)
+├── _sessions_index.json              # Персистентный индекс (переживает рестарты)
 └── <session-id>/
-    ├── index.html                # HTML с инжектированным скриншот-оверлеем
-    ├── assets/                   # Все перехваченные ресурсы
-    │   └── lusion.co/
-    │       └── _astro/           # JS/CSS/шрифты/WebGL-текстуры...
+    ├── index.html                    # HTML с перезаписанными статическими URL + SW-регистрацией
+    ├── sw.js                         # Service Worker: 105+ ресурсов в карте offline-кеша
+    ├── assets/
+    │   ├── lusion.co/
+    │   │   ├── _astro/               # JS/CSS бандлы Astro
+    │   │   └── assets/
+    │   │       ├── fonts/            # Шрифты (Aeonik-Medium.woff2, ...)
+    │   │       └── images/           # Иконки, текстуры
+    │   └── lusion.dev/
+    │       └── assets/
+    │           ├── projects/         # WebP-текстуры карт глубины для 3D
+    │           └── audios/           # Аудио для 3D-сцен (.ogg)
     ├── screenshots/
-    │   └── index.jpg             # Скриншот реального рендера (WebGL включён)
-    └── links.json                # BFS-индекс: url, depth, links, assetsDownloaded
+    │   └── index.jpg                 # Скриншот реального рендера из Playwright
+    └── links.json                    # BFS-индекс с метаданными
 ```
-
-**Почему assets используют абсолютные API-пути:**
-HTML содержит `href="/api/viewer/site/{id}/assets/..."` — это гарантирует корректную загрузку через встроенный сервер, независимо от вложенности страницы.
-
----
-
-## Особенности работы с WebGL/SPA
-
-### Почему WebGL нельзя "сохранить" обычным способом
-
-WebGL рендерит в `<canvas>` — это пиксели в GPU-буфере, а не HTML. Cheerio, jsdom или любой парсер не видит 3D-контент. `canvas.toDataURL()` возвращает пустое изображение для WebGL без `preserveDrawingBuffer`.
-
-### Наше решение: Playwright screenshot
-
-`page.screenshot()` делает снимок всего экрана браузера напрямую из GPU (composited frame) — **это единственный надёжный способ захватить WebGL-рендер**. Полученный JPEG встраивается в сохранённую страницу как overlay.
-
-### Перехват ресурсов вместо скачивания по URL
-
-`page.on("response")` перехватывает ВСЕ сетевые запросы браузера:
-- JavaScript-бандлы (React, Three.js, анимации)
-- CSS (включая CSS-in-JS)
-- WebGL-текстуры, WASM, 3D-модели (.glb/.gltf)
-- Шрифты, иконки
-
-Это работает даже для ресурсов, которые браузер запрашивает из JS через XHR/fetch.
 
 ---
 
 ## Демонстрация (собеседование)
 
-### Сценарий демо:
+### Сценарий:
 
-1. **Открыть** — вставить `https://lusion.co`, нажать START
-2. **Показать лог** в реальном времени:
-   - `SPA/canvas detected` — автоматическое определение
-   - `WebGL/3D detected` — подтверждение 3D-сцены
-   - `104 assets captured` — все ресурсы перехвачены
-   - `Injected screenshot overlay` — скриншот WebGL встроен
-3. **SCREENSHOTS** — показать скриншот реальной Three.js сцены
-4. **PAGES CRAWLED → Open** — открыть сохранённую страницу с screenshot overlay
-5. **"TRY LIVE JS VERSION"** — убрать оверлей, посмотреть загрузку сохранённого JS/CSS
+1. **START** на `https://lusion.co`
+2. Лог показывает: `WebGL/3D detected` → `105 assets intercepted` → `sw.js (23KB, 105 assets)`
+3. **PAGES CRAWLED → Open** — открывается сохранённая страница
+4. **Первая загрузка**: статические ресурсы из локального кеша, SW устанавливается
+5. **Автоматическая перезагрузка** (SW берёт управление)
+6. **Three.js запускается**: загружает текстуры → **SW перехватывает** → отдаёт с диска
+7. **WebGL сцена рендерится** — мышь работает, анимации работают
 
-### Ключевые тезисы для защиты:
+### Ключевые тезисы:
 
 | Тезис | Техническая суть |
 |-------|-----------------|
-| "Настоящий браузер" | Playwright Chromium — полный V8, GPU WebGL, реальные сетевые запросы |
-| "Перехват на уровне браузера" | `page.on("response")` — не парсим HTML, слушаем сеть |
-| "WebGL захватывается через скриншот" | `page.screenshot()` → composited GPU frame |
-| "Ждём stabilization" | `networkidle` + `MutationObserver` → DOM не меняется 600ms |
-| "BFS с глубиной" | Очередь URL + `visited` Set + ограничение depth |
-| "Сессии персистентны" | `_sessions_index.json` → History не теряется при рестарте |
+| "Перехват на уровне браузера" | `page.on("response")` — не парсим HTML, слушаем реальные сетевые ответы |
+| "Service Worker = оффлайн-прокси" | SW перехватывает fetch(), возвращает локальные файлы |
+| "Two-pass URL rewriting" | Статические ресурсы в HTML → локальные пути; динамические fetch() → через SW |
+| "Кросс-доменные ресурсы" | lusion.dev, CDN и т.д. — SW перехватывает по точному URL |
+| "Path-based fallback" | SW также матчит по pathname (для относительных URL в JS) |
+| "BFS с глубиной" | Очередь URL + visited Set + ограничение depth |
+| "Персистентные сессии" | `_sessions_index.json` → History не теряется при рестарте сервера |
 
 ---
 
@@ -159,7 +182,7 @@ WebGL рендерит в `<canvas>` — это пиксели в GPU-буфер
 | GET | `/api/crawler/sessions/:id` | Детали + лог сессии |
 | GET | `/api/crawler/sessions/:id/links` | BFS-индекс страниц |
 | GET | `/api/viewer/site/:id` | Открыть сохранённый сайт |
-| GET | `/api/viewer/site/:id/{*path}` | Конкретный файл (HTML, CSS, скриншот) |
+| GET | `/api/viewer/site/:id/{*path}` | Конкретный файл (HTML, CSS, sw.js, скриншот) |
 
 ```bash
 # Запуск через curl
