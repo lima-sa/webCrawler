@@ -216,6 +216,20 @@ function patchAndGuardHtml(html: string, sessionId: string, siteOrigin = "https:
   return guard + "\n" + html;
 }
 
+// Strip any srcset/data-srcset entries that are NOT already local /api/viewer/... paths.
+// If all entries are external, remove the attribute entirely so the browser falls back to src.
+// This fixes existing crawled sessions where srcset was not rewritten during crawl phase.
+function stripExternalSrcsets(html: string): string {
+  return html.replace(/(\s(?:srcset|data-srcset))=["']([^"']+)["']/gi, (match, attr, value) => {
+    const kept = value.split(",").map((part: string) => {
+      const url = part.trim().split(/\s+/)[0];
+      return url.startsWith("/api/viewer/") ? part : null;
+    }).filter(Boolean) as string[];
+    if (kept.length === 0) return ""; // remove attribute entirely
+    return `${attr}="${kept.join(", ")}"`;
+  });
+}
+
 // Detect the "real" MIME type for a saved asset file.
 // Handles our naming convention where query hashes are inserted before the extension
 // (new: "image_abc123.jpg") as well as the legacy convention where they come after
@@ -280,7 +294,8 @@ function sendHtmlWithGuard(res: any, filePath: string, sessionId: string, siteOr
   if (filePath.endsWith(".html")) {
     try {
       const raw = fs.readFileSync(filePath, "utf-8");
-      const html = patchAndGuardHtml(raw, sessionId, siteOrigin);
+      const stripped = stripExternalSrcsets(raw);
+      const html = patchAndGuardHtml(stripped, sessionId, siteOrigin);
       res.setHeader("Content-Type", "text/html; charset=utf-8");
       res.send(html);
       return;

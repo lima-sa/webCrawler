@@ -546,29 +546,49 @@ function rewriteHtmlAssets(
     if (u) $(el).attr("href", u);
   });
 
+  // Rewrite srcset value: keep only captured entries; if none remain, remove attr (browser uses src)
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  function rewriteSrcset(el: any): void {
+    const srcset = $(el).attr("srcset");
+    if (!srcset) return;
+    const rw = srcset.split(",").map((part) => {
+      const [url, ...rest] = part.trim().split(/\s+/);
+      const lu = localApiUrl(url);
+      return lu ? [lu, ...rest].join(" ") : null; // null = entry not captured → drop it
+    }).filter(Boolean) as string[];
+    if (rw.length > 0) $(el).attr("srcset", rw.join(", "));
+    else $(el).removeAttr("srcset"); // all entries missing → browser falls back to src
+  }
+
   // <img src / srcset / data-src>
   $("img").each((_, el) => {
     const u = localApiUrl($(el).attr("src"));
     if (u) $(el).attr("src", u);
-    const srcset = $(el).attr("srcset");
-    if (srcset) {
-      const rw = srcset.split(",").map((part) => {
-        const [url, ...rest] = part.trim().split(/\s+/);
-        const lu = localApiUrl(url);
-        return lu ? [lu, ...rest].join(" ") : part;
-      }).join(", ");
-      $(el).attr("srcset", rw);
-    }
-    for (const attr of ["data-src", "data-lazy-src", "data-original"]) {
+    rewriteSrcset(el);
+    for (const attr of ["data-src", "data-lazy-src", "data-original", "data-srcset"]) {
       const v = $(el).attr(attr);
-      if (v) { const u2 = localApiUrl(v); if (u2) $(el).attr(attr, u2); }
+      if (v) {
+        if (attr === "data-srcset") {
+          // treat like srcset
+          const rw = v.split(",").map((part) => {
+            const [url2, ...rest] = part.trim().split(/\s+/);
+            const lu = localApiUrl(url2);
+            return lu ? [lu, ...rest].join(" ") : null;
+          }).filter(Boolean) as string[];
+          if (rw.length > 0) $(el).attr(attr, rw.join(", "));
+          else $(el).removeAttr(attr);
+        } else {
+          const u2 = localApiUrl(v); if (u2) $(el).attr(attr, u2);
+        }
+      }
     }
   });
 
-  // <source src>
+  // <source src / srcset> (inside <picture> or <video>)
   $("source").each((_, el) => {
     const u = localApiUrl($(el).attr("src"));
     if (u) $(el).attr("src", u);
+    rewriteSrcset(el);
   });
 
   // <video src / poster>
