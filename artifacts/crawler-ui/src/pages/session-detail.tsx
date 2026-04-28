@@ -7,7 +7,7 @@ import { LogViewer } from "@/components/log-viewer";
 import { formatDate, formatDuration } from "@/lib/format";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { ArrowLeft, TerminalSquare, FileText, CheckCircle2, XCircle } from "lucide-react";
+import { ArrowLeft, TerminalSquare, FileText, CheckCircle2, XCircle, Image, ExternalLink } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 
@@ -93,6 +93,10 @@ export default function SessionDetail() {
               PAGES CRAWLED
               <Badge variant="secondary" className="ml-2 bg-background">{session.pagesCrawled}</Badge>
             </TabsTrigger>
+            <TabsTrigger value="screenshots" className="font-mono data-[state=active]:bg-primary/20 data-[state=active]:text-primary gap-2">
+              <Image className="h-4 w-4" />
+              SCREENSHOTS
+            </TabsTrigger>
           </TabsList>
           
           <TabsContent value="logs" className="mt-4">
@@ -115,11 +119,12 @@ export default function SessionDetail() {
                     <Table>
                       <TableHeader className="bg-muted/50 sticky top-0 backdrop-blur-md">
                         <TableRow>
-                          <TableHead className="font-mono w-[100px]">Status</TableHead>
+                          <TableHead className="font-mono w-[60px]">Status</TableHead>
                           <TableHead className="font-mono">URL</TableHead>
-                          <TableHead className="font-mono">Local Path</TableHead>
+                          <TableHead className="font-mono">Local File</TableHead>
                           <TableHead className="font-mono text-right">Depth</TableHead>
                           <TableHead className="font-mono text-right">Links</TableHead>
+                          <TableHead className="font-mono text-right">Open</TableHead>
                         </TableRow>
                       </TableHeader>
                       <TableBody>
@@ -129,17 +134,30 @@ export default function SessionDetail() {
                               {page.status === 'success' ? (
                                 <CheckCircle2 className="h-4 w-4 text-green-500" />
                               ) : (
-                                <span title={page.error || "Error"}><XCircle className="h-4 w-4 text-destructive" /></span>
+                                <span title={(page as any).error || "Error"}><XCircle className="h-4 w-4 text-destructive" /></span>
                               )}
                             </TableCell>
-                            <TableCell className="font-mono text-xs truncate max-w-[250px]" title={page.url}>
+                            <TableCell className="font-mono text-xs truncate max-w-[220px]" title={page.url}>
                               {page.url}
                             </TableCell>
-                            <TableCell className="font-mono text-xs text-muted-foreground truncate max-w-[200px]" title={page.localPath}>
+                            <TableCell className="font-mono text-xs text-muted-foreground truncate max-w-[160px]" title={page.localPath}>
                               {page.localPath}
                             </TableCell>
                             <TableCell className="font-mono text-right">{page.depth}</TableCell>
                             <TableCell className="font-mono text-right">{page.links?.length || 0}</TableCell>
+                            <TableCell className="text-right">
+                              {page.status === 'success' && page.localPath && (
+                                <a
+                                  href={`/api/viewer/site/${session.id}/${page.localPath}`}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                >
+                                  <Button variant="ghost" size="icon" className="h-7 w-7">
+                                    <ExternalLink className="h-3.5 w-3.5" />
+                                  </Button>
+                                </a>
+                              )}
+                            </TableCell>
                           </TableRow>
                         ))}
                       </TableBody>
@@ -148,6 +166,52 @@ export default function SessionDetail() {
                 )}
               </CardContent>
             </Card>
+          </TabsContent>
+
+          <TabsContent value="screenshots" className="mt-4">
+            {linksLoading ? (
+              <div className="p-8 text-center text-muted-foreground font-mono">Loading...</div>
+            ) : !linkIndex?.pages || linkIndex.pages.length === 0 ? (
+              <div className="p-8 text-center text-muted-foreground font-mono">No pages crawled yet.</div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                {linkIndex.pages
+                  .filter((p) => p.status === 'success' && (p as any).screenshotPath)
+                  .map((page, i) => (
+                    <Card key={i} className="border-border overflow-hidden group">
+                      <a
+                        href={`/api/viewer/site/${session.id}/${page.localPath}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="block"
+                      >
+                        <div className="relative overflow-hidden bg-muted aspect-video">
+                          <img
+                            src={`/api/viewer/site/${session.id}/${(page as any).screenshotPath}`}
+                            alt={page.url}
+                            className="w-full h-full object-cover object-top group-hover:scale-105 transition-transform duration-300"
+                            onError={(e) => {
+                              (e.target as HTMLImageElement).style.display = "none";
+                            }}
+                          />
+                          <div className="absolute inset-0 bg-black/0 group-hover:bg-black/20 transition-colors flex items-center justify-center opacity-0 group-hover:opacity-100">
+                            <ExternalLink className="h-8 w-8 text-white drop-shadow-lg" />
+                          </div>
+                        </div>
+                        <CardContent className="p-3">
+                          <p className="font-mono text-xs text-muted-foreground truncate" title={page.url}>{page.url}</p>
+                          <p className="font-mono text-xs text-primary mt-1">depth {page.depth} · {page.links?.length || 0} links</p>
+                        </CardContent>
+                      </a>
+                    </Card>
+                  ))}
+                {linkIndex.pages.filter((p) => p.status === 'success' && (p as any).screenshotPath).length === 0 && (
+                  <div className="col-span-full p-8 text-center text-muted-foreground font-mono">
+                    No screenshots available yet.
+                  </div>
+                )}
+              </div>
+            )}
           </TabsContent>
         </Tabs>
       </div>
