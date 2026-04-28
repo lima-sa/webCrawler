@@ -112,26 +112,26 @@ self.addEventListener('fetch', (event) => {
 
 ---
 
-### На своём ноутбуке (macOS / Linux / WSL)
+### На своём ноутбуке (Windows / macOS / Linux / WSL)
 
 #### Требования
 
 | Инструмент | Минимальная версия | Установка |
 |---|---|---|
-| Node.js | 20 LTS+ | https://nodejs.org или `nvm install 20` |
+| Node.js | 20 LTS+ | https://nodejs.org |
 | pnpm | 9+ | `npm i -g pnpm` |
 | Git | любая | https://git-scm.com |
 
-> **Windows**: рекомендуется WSL2 (Ubuntu). Playwright Chromium работает в WSL2.  
-> **macOS**: требуется XCode CLI Tools (`xcode-select --install`).
+> **macOS**: требуется XCode CLI Tools — `xcode-select --install`
 
 ---
 
 #### Шаг 1 — Скачать проект из Replit
 
 **Вариант A: через Replit Shell**
+
+В Shell Replit выполните:
 ```bash
-# В Shell Replit — создать zip-архив проекта
 cd /home/runner/workspace
 zip -r /tmp/scrapeterm.zip . \
   --exclude "*/node_modules/*" \
@@ -139,13 +139,10 @@ zip -r /tmp/scrapeterm.zip . \
   --exclude "*/crawled-sites/*" \
   --exclude "*/.local/*"
 ```
-Затем скачать файл через **Files → /tmp/scrapeterm.zip → Download**.
+Затем скачайте через **Files → /tmp/scrapeterm.zip → Download** и распакуйте.
 
 **Вариант B: через GitHub**
 ```bash
-# Подключить к GitHub репозиторию через Replit Git-интеграцию
-# (Version Control → Connect to GitHub)
-# Затем на локальной машине:
 git clone https://github.com/<your-username>/<repo>.git scrapeterm
 cd scrapeterm
 ```
@@ -155,20 +152,25 @@ cd scrapeterm
 #### Шаг 2 — Установить зависимости
 
 ```bash
-cd scrapeterm          # или куда распаковали zip
-pnpm install           # устанавливает все воркспейс-пакеты
+cd scrapeterm
+pnpm install
 ```
 
 ---
 
 #### Шаг 3 — Установить Chromium для Playwright
 
+**macOS / Linux / WSL:**
 ```bash
 pnpm --filter @workspace/api-server exec playwright install chromium
 ```
 
-> Скачает ~170 MB Chromium в `~/.cache/ms-playwright/`.  
-> На Linux дополнительно нужны системные библиотеки:
+**Windows (PowerShell от Администратора):**
+```powershell
+pnpm --filter @workspace/api-server exec playwright install chromium
+```
+
+> Скачает ~170 MB Chromium. На Linux/WSL дополнительно:
 > ```bash
 > pnpm --filter @workspace/api-server exec playwright install-deps chromium
 > ```
@@ -177,107 +179,166 @@ pnpm --filter @workspace/api-server exec playwright install chromium
 
 #### Шаг 4 — Запустить API-сервер
 
-Открыть **первый терминал**:
+Откройте **первый терминал** в папке проекта:
 
+**macOS / Linux / WSL:**
 ```bash
 cd artifacts/api-server
-PORT=8080 pnpm run dev
+pnpm run dev
 ```
 
-Сервер запустится на `http://localhost:8080`.  
-Лог: `API server listening on port 8080`.
+**Windows — PowerShell:**
+```powershell
+cd artifacts\api-server
+pnpm run dev
+```
 
-> **Сессии сохраняются** в `~/crawled-sites/` (домашняя папка вашего пользователя ОС).
+**Windows — CMD:**
+```cmd
+cd artifacts\api-server
+pnpm run dev
+```
+
+Сервер запустится на `http://localhost:8080` (порт по умолчанию).
+
+> Хотите другой порт? Задайте переменную перед командой:
+> - PowerShell: `$env:PORT=9000; pnpm run dev`
+> - CMD: `set PORT=9000 && pnpm run dev`
+> - macOS/Linux: `PORT=9000 pnpm run dev`
+
+> **Сессии сохраняются** в `%USERPROFILE%\crawled-sites\` (Windows) или `~/crawled-sites/` (macOS/Linux).
 
 ---
 
 #### Шаг 5 — Запустить веб-интерфейс
 
-Открыть **второй терминал**:
+Откройте **второй терминал** в папке проекта:
 
+**macOS / Linux / WSL:**
 ```bash
 cd artifacts/crawler-ui
-PORT=5173 BASE_PATH=/ pnpm run dev
+pnpm run dev
+```
+
+**Windows — PowerShell:**
+```powershell
+cd artifacts\crawler-ui
+pnpm run dev
+```
+
+**Windows — CMD:**
+```cmd
+cd artifacts\crawler-ui
+pnpm run dev
 ```
 
 Откройте браузер: **http://localhost:5173**
+
+> Если нужен другой порт UI:
+> - PowerShell: `$env:PORT=4000; pnpm run dev`
+> - CMD: `set PORT=4000 && pnpm run dev`
 
 ---
 
 #### Шаг 6 — Открыть сохранённые сайты
 
-После краулинга нажмите **Open** у нужной сессии — откроется сайт через:
+После краулинга интерфейс покажет ссылку вида:
 
 ```
-http://localhost:8080/api/viewer/site/<session-id>
+http://localhost:5173/api/viewer/site/<session-id>
 ```
 
-Или напрямую через curl для проверки API:
+Просто нажмите **OPEN** в интерфейсе — ссылка видна сразу после старта краулинга.
+
+Или напрямую через curl / PowerShell:
+
+**macOS / Linux / WSL:**
 ```bash
-# Список всех сессий
+# Список сессий
 curl http://localhost:8080/api/crawler/sessions
 
-# Запустить новый краулинг
+# Запустить краулинг
 curl -X POST http://localhost:8080/api/crawler/start \
   -H "Content-Type: application/json" \
   -d '{"url": "https://lusion.co", "depth": 2}'
 ```
 
+**Windows — PowerShell:**
+```powershell
+# Список сессий
+Invoke-RestMethod http://localhost:8080/api/crawler/sessions
+
+# Запустить краулинг
+Invoke-RestMethod -Method POST http://localhost:8080/api/crawler/start `
+  -ContentType "application/json" `
+  -Body '{"url": "https://lusion.co", "depth": 2}'
+```
+
 ---
 
-#### Полезные переменные окружения
+#### Переменные окружения
 
 | Переменная | Дефолт | Описание |
 |---|---|---|
-| `PORT` | `8080` | Порт API-сервера |
-| `CRAWLED_SITES_DIR` | `~/crawled-sites` | Папка для сохранения сессий (если задана) |
+| `PORT` | `8080` (api) / `5173` (ui) | Порт сервиса |
+| `API_PORT` | `8080` | Порт api-server (для Vite proxy на UI) |
+| `CRAWLED_SITES_DIR` | `~/crawled-sites` | Папка для сохранения сессий |
 | `PLAYWRIGHT_BROWSERS_PATH` | авто | Кастомный путь к Chromium |
 
 ---
 
-#### Структура файлов после установки
+#### Структура файлов
 
 ```
 scrapeterm/
 ├── artifacts/
-│   ├── api-server/        # Express-бэкенд (порт 8080)
-│   │   └── src/
-│   │       ├── lib/crawler.ts    # Движок краулера (Playwright)
-│   │       └── routes/crawler.ts # REST API + viewer
-│   └── crawler-ui/        # React+Vite фронтенд (порт 5173)
-├── pnpm-workspace.yaml    # Монорепо-конфигурация
-└── inf.md                 # Эта документация
+│   ├── api-server/            # Express-бэкенд (порт 8080)
+│   │   ├── src/
+│   │   │   ├── lib/crawler.ts     # Движок краулера (Playwright)
+│   │   │   └── routes/crawler.ts  # REST API + viewer
+│   │   └── .env.example           # Шаблон переменных окружения
+│   └── crawler-ui/            # React+Vite фронтенд (порт 5173)
+│       └── .env.example           # Шаблон переменных окружения
+├── pnpm-workspace.yaml        # Монорепо-конфигурация
+└── inf.md                     # Эта документация
 ```
-
-После `pnpm install` каждый пакет имеет собственный `node_modules` (pnpm store).  
-Chromium устанавливается один раз в `~/.cache/ms-playwright/`.
 
 ---
 
 #### Troubleshooting
 
-**`Error: No usable sandbox`** (Linux):
+**`Error: No usable sandbox`** (Linux / WSL):
 ```bash
-# Запускать краулер с --no-sandbox (уже прописано в коде)
-# Если всё ещё ошибка:
 sudo sysctl -w kernel.unprivileged_userns_clone=1
 ```
+(уже прописан `--no-sandbox` в коде, это резервный вариант)
 
-**Chromium не найден**:
+**Chromium не найден:**
 ```bash
-# Проверить путь
+# macOS/Linux
 ls ~/.cache/ms-playwright/
-# Переустановить
+pnpm --filter @workspace/api-server exec playwright install chromium
+
+# Windows (PowerShell)
+dir $env:LOCALAPPDATA\ms-playwright
 pnpm --filter @workspace/api-server exec playwright install chromium
 ```
 
-**Порт занят**:
-```bash
-PORT=8081 pnpm run dev   # использовать другой порт
+**Порт занят:**
+- PowerShell: `$env:PORT=8081; pnpm run dev`
+- CMD: `set PORT=8081 && pnpm run dev`
+- macOS/Linux: `PORT=8081 pnpm run dev`
+
+**Windows: `'pnpm' is not recognized`:**
+```powershell
+npm install -g pnpm
+# Перезапустить PowerShell
 ```
 
-**WSL2 — браузер не открывается** (только headless краулинг, это нормально):  
-Всё работает headless — браузер невидимый, это ожидаемо.
+**Windows: ошибка запуска Playwright / Chromium:**  
+Убедитесь, что запускаете PowerShell **не от Администратора** — Chromium sandbox конфликтует с правами администратора.
+
+**WSL2 — браузер невидим:** Это ожидаемо, краулинг работает в headless-режиме.
 
 ---
 

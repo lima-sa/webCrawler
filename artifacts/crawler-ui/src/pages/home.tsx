@@ -8,13 +8,14 @@ import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/com
 import { LogViewer } from "@/components/log-viewer";
 import { SessionStatusBadge } from "@/components/session-status-badge";
 import { useStartCrawl, useStopCrawl, useGetSession, getGetSessionQueryKey, CrawlSessionStatus } from "@workspace/api-client-react";
-import { Play, Square, Activity, Database, Link as LinkIcon, Image as ImageIcon } from "lucide-react";
+import { Play, Square, Activity, Database, Link as LinkIcon, Image as ImageIcon, ExternalLink, Copy, Check } from "lucide-react";
 import { formatDuration } from "@/lib/format";
 
 export default function Home() {
   const [url, setUrl] = useState("");
   const [depth, setDepth] = useState("5");
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
 
   const startMutation = useStartCrawl();
   const stopMutation = useStopCrawl();
@@ -51,6 +52,18 @@ export default function Home() {
 
   const isActiveSessionRunning = sessionData?.status === CrawlSessionStatus.running || sessionData?.status === CrawlSessionStatus.pending;
   const isComplete = sessionData?.status === CrawlSessionStatus.completed || sessionData?.status === CrawlSessionStatus.stopped || sessionData?.status === CrawlSessionStatus.error;
+
+  const viewerUrl = activeSessionId
+    ? `${window.location.origin}/api/viewer/site/${activeSessionId}`
+    : null;
+
+  const handleCopy = () => {
+    if (!viewerUrl) return;
+    navigator.clipboard.writeText(viewerUrl).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    });
+  };
 
   return (
     <Layout>
@@ -191,6 +204,44 @@ export default function Home() {
                 <LogViewer logs={sessionData.log || []} />
               </CardContent>
             </Card>
+
+            {viewerUrl && (
+              <Card className="border-primary/30 bg-card">
+                <CardContent className="p-4">
+                  <p className="text-xs font-mono text-muted-foreground mb-2 flex items-center gap-1">
+                    <ExternalLink className="h-3 w-3" />
+                    Ссылка для открытия в новой вкладке
+                  </p>
+                  <div className="flex items-center gap-2">
+                    <code className="flex-1 text-sm font-mono bg-muted px-3 py-2 rounded border border-border truncate text-primary">
+                      {viewerUrl}
+                    </code>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="font-mono text-xs shrink-0 gap-1"
+                      onClick={handleCopy}
+                      title="Копировать ссылку"
+                    >
+                      {copied ? <Check className="h-3 w-3 text-green-500" /> : <Copy className="h-3 w-3" />}
+                      {copied ? "COPIED" : "COPY"}
+                    </Button>
+                    <a href={viewerUrl} target="_blank" rel="noopener noreferrer">
+                      <Button
+                        variant="default"
+                        size="sm"
+                        className="font-mono text-xs shrink-0 gap-1"
+                        disabled={!isComplete}
+                        title={isComplete ? "Открыть сохранённый сайт" : "Дождитесь завершения краулинга"}
+                      >
+                        <ExternalLink className="h-3 w-3" />
+                        OPEN
+                      </Button>
+                    </a>
+                  </div>
+                </CardContent>
+              </Card>
+            )}
           </div>
         )}
       </div>
