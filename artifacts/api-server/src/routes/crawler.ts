@@ -110,10 +110,8 @@ router.get("/viewer/sessions", async (_req, res): Promise<void> => {
 });
 
 // Inject guard to isolate the saved page from the parent frame and prevent auth-redirect loops
-function patchAndGuardHtml(html: string, sessionId: string): string {
+function patchAndGuardHtml(html: string, sessionId: string, siteOrigin = "https://example.com"): string {
   if (html.includes("__scrapeterm_guard")) return html; // already present
-
-  const viewerBase = `/api/viewer/site/${sessionId}/`;
 
   const guard = `<script id="__scrapeterm_guard">
 /* SCRAPE_TERM: saved-site isolation guard */
@@ -127,12 +125,14 @@ function patchAndGuardHtml(html: string, sessionId: string): string {
     }
 
     // ── 2. Spoof window.location so SPA routers see the site root ──────────
-    //    e.g. Astro checks pathname to match routes; '/api/viewer/...' won't match,
-    //    so it would redirect to '/'. We make it see '/' instead.
     try {
       Object.defineProperty(window.location, 'pathname', { get: function() { return '/'; }, configurable: true });
       Object.defineProperty(window.location, 'href', {
-        get: function() { return 'https://lusion.co/'; },
+        get: function() { return ${JSON.stringify(siteOrigin + "/")}; },
+        configurable: true
+      });
+      Object.defineProperty(window.location, 'origin', {
+        get: function() { return ${JSON.stringify(siteOrigin)}; },
         configurable: true
       });
     } catch(e2) {}
@@ -166,6 +166,44 @@ function patchAndGuardHtml(html: string, sessionId: string): string {
         return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
       });
     };
+
+    // ── 6. Auto-remove cookie/GDPR consent popups ─────────────────────────
+    function removeCookieBanners() {
+      var ids = ['CybotCookiebotDialog','onetrust-consent-sdk','onetrust-banner-sdk',
+        'onetrust-accept-btn-handler','cookie-law-info-bar','cookie_action_close_header',
+        'cookiebanner','cookie-notice','cookie-banner','gdpr-cookie-notice',
+        'consent-popup','cc-main','cc-window','cc-banner','moove_gdpr_cookie_modal',
+        'CookieConsent','cookieConsent','cookie-policy-banner'];
+      var classes = ['cookie-banner','cookie-notice','cookie-popup','cookie-consent',
+        'gdpr-banner','gdpr-notice','consent-banner','cc-banner','cc-window',
+        'cookie-law-info-bar','cookiebot','cookie-overlay','cookies-overlay'];
+
+      ids.forEach(function(id) {
+        var el = document.getElementById(id); if (el) el.remove();
+      });
+      classes.forEach(function(cls) {
+        document.querySelectorAll('.'+cls).forEach(function(el) { el.remove(); });
+      });
+      // Remove any fixed/sticky overlay matching cookie/consent/gdpr keywords
+      document.querySelectorAll('*').forEach(function(el) {
+        var id = (el.id||'').toLowerCase();
+        var cls = (el.className && typeof el.className==='string' ? el.className : '').toLowerCase();
+        var combined = id + ' ' + cls;
+        if (/(cookie|consent|gdpr|cookiebot|onetrust|cookielaw)/.test(combined)) {
+          var s = window.getComputedStyle(el);
+          if (s.position === 'fixed' || s.position === 'sticky' || s.zIndex > 999) {
+            el.remove();
+          }
+        }
+      });
+      // Restore body scroll (popups often add overflow:hidden)
+      document.body && (document.body.style.overflow = '');
+      document.documentElement && (document.documentElement.style.overflow = '');
+    }
+    removeCookieBanners();
+    document.addEventListener('DOMContentLoaded', removeCookieBanners);
+    setTimeout(removeCookieBanners, 800);
+    setTimeout(removeCookieBanners, 2500);
   } catch(e) {}
 })();
 </script>`;
@@ -237,12 +275,12 @@ function patchJs(src: string): string {
   return src;
 }
 
-function sendHtmlWithGuard(res: any, filePath: string, sessionId: string): void {
+function sendHtmlWithGuard(res: any, filePath: string, sessionId: string, siteOrigin = "https://example.com"): void {
   // Patch HTML: inject isolation guard
   if (filePath.endsWith(".html")) {
     try {
       const raw = fs.readFileSync(filePath, "utf-8");
-      const html = patchAndGuardHtml(raw, sessionId);
+      const html = patchAndGuardHtml(raw, sessionId, siteOrigin);
       res.setHeader("Content-Type", "text/html; charset=utf-8");
       res.send(html);
       return;
@@ -276,11 +314,16 @@ function sendHtmlWithGuard(res: any, filePath: string, sessionId: string): void 
   res.sendFile(filePath);
 }
 
+function getSiteOrigin(session: ReturnType<typeof getSession>): string {
+  try { return new URL(session?.url ?? "").origin; } catch { return "https://example.com"; }
+}
+
 router.get("/viewer/site/:sessionId/{*splat}", async (req, res, next): Promise<void> => {
   const sessionId = Array.isArray(req.params.sessionId) ? req.params.sessionId[0] : req.params.sessionId;
   // Derive outputDir from convention — works even after server restart (no in-memory session needed)
   const session = getSession(sessionId);
   const outputDir = session?.outputDir ?? path.join(os.homedir(), "crawled-sites", sessionId);
+  const siteOrigin = getSiteOrigin(session);
 
   if (!fs.existsSync(outputDir)) {
     res.status(404).json({ error: "Output directory not found" });
@@ -305,25 +348,26 @@ router.get("/viewer/site/:sessionId/{*splat}", async (req, res, next): Promise<v
   if (!fs.existsSync(filePath)) {
     const indexPath = path.join(outputDir, "index.html");
     if (fs.existsSync(indexPath)) {
-      sendHtmlWithGuard(res, indexPath, sessionId);
+      sendHtmlWithGuard(res, indexPath, sessionId, siteOrigin);
       return;
     }
     const allHtml = fs.readdirSync(outputDir).filter((f) => f.endsWith(".html"));
     if (allHtml.length > 0) {
-      sendHtmlWithGuard(res, path.join(outputDir, allHtml[0]), sessionId);
+      sendHtmlWithGuard(res, path.join(outputDir, allHtml[0]), sessionId, siteOrigin);
       return;
     }
     res.status(404).json({ error: "File not found" });
     return;
   }
 
-  sendHtmlWithGuard(res, filePath, sessionId);
+  sendHtmlWithGuard(res, filePath, sessionId, siteOrigin);
 });
 
 router.get("/viewer/site/:sessionId", async (req, res): Promise<void> => {
   const sessionId = Array.isArray(req.params.sessionId) ? req.params.sessionId[0] : req.params.sessionId;
   const session = getSession(sessionId);
   const outputDir = session?.outputDir ?? path.join(os.homedir(), "crawled-sites", sessionId);
+  const siteOrigin = getSiteOrigin(session);
 
   if (!fs.existsSync(outputDir)) {
     res.status(404).json({ error: "Output directory not found" });
@@ -332,7 +376,7 @@ router.get("/viewer/site/:sessionId", async (req, res): Promise<void> => {
 
   const indexPath = path.join(outputDir, "index.html");
   if (fs.existsSync(indexPath)) {
-    sendHtmlWithGuard(res, indexPath, sessionId);
+    sendHtmlWithGuard(res, indexPath, sessionId, siteOrigin);
     return;
   }
 

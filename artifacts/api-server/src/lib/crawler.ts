@@ -208,12 +208,41 @@ async function setupAssetInterception(page: Page, assetsDir: string, globalMap: 
       if (!url || url.startsWith("data:") || url.startsWith("blob:")) return;
       const ct = response.headers()["content-type"] || "";
       if (!shouldCapture(url, ct)) return;
-      if (globalMap.has(url)) return; // already captured
+
+      // Collect the full redirect chain for this response so that proxy URLs
+      // (like /_ipx/..., /_next/image?url=..., Imgix, Cloudinary, etc.) are
+      // also stored in globalMap and will be rewritten in HTML/CSS/JS.
+      const redirectChain: string[] = [];
+      try {
+        let req = response.request().redirectedFrom();
+        while (req) {
+          const u = req.url();
+          if (u && !u.startsWith("data:") && !u.startsWith("blob:")) {
+            redirectChain.push(u);
+          }
+          req = req.redirectedFrom();
+        }
+      } catch {}
+
+      // If the final URL is already mapped, also register any redirect sources
+      if (globalMap.has(url)) {
+        const existingPath = globalMap.get(url)!;
+        for (const origUrl of redirectChain) {
+          if (!globalMap.has(origUrl)) globalMap.set(origUrl, existingPath);
+        }
+        return;
+      }
 
       // Compute local path — add extension from Content-Type if URL has none
       const localPath = urlToLocalPath(url, assetsDir, ct);
 
-      if (fs.existsSync(localPath)) { globalMap.set(url, localPath); return; }
+      if (fs.existsSync(localPath)) {
+        globalMap.set(url, localPath);
+        for (const origUrl of redirectChain) {
+          if (!globalMap.has(origUrl)) globalMap.set(origUrl, localPath);
+        }
+        return;
+      }
 
       const body = await response.body().catch(() => null);
       if (!body || body.length === 0) return;
@@ -222,6 +251,10 @@ async function setupAssetInterception(page: Page, assetsDir: string, globalMap: 
       fs.mkdirSync(path.dirname(localPath), { recursive: true });
       fs.writeFileSync(localPath, body);
       globalMap.set(url, localPath);
+      // Map all redirect-chain URLs (/_ipx/..., /_next/image?..., etc.) to the same file
+      for (const origUrl of redirectChain) {
+        if (!globalMap.has(origUrl)) globalMap.set(origUrl, localPath);
+      }
     } catch {}
   });
 }
