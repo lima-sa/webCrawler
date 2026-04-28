@@ -171,9 +171,18 @@ function urlToLocalPath(assetUrl: string, assetsDir: string, contentType = ""): 
     const u = new URL(assetUrl);
     let pathname = u.pathname.replace(/^\//, "");
     if (!pathname) pathname = "_root";
-    const qhash = u.search ? "_" + Buffer.from(u.search).toString("base64url").slice(0, 8) : "";
-    let localPath = path.join(assetsDir, u.hostname, pathname + qhash);
-    // Append correct extension if the file has none (e.g. /gtag/js?id=...)
+
+    if (u.search) {
+      // Insert query hash BEFORE the extension so MIME type stays correct.
+      // e.g. "image.jpg?v=2" → "image_4f5a8b2c.jpg"  (NOT "image.jpg_4f5a8b2c")
+      const qhash = "_" + Buffer.from(u.search).toString("base64url").slice(0, 8);
+      const ext = path.extname(pathname);           // ".jpg", ".css", "" …
+      const base = ext ? pathname.slice(0, -ext.length) : pathname;
+      pathname = base + qhash + ext;
+    }
+
+    let localPath = path.join(assetsDir, u.hostname, pathname);
+    // Add extension from Content-Type when the URL path has none (e.g. /gtag/js?id=…)
     if (contentType && !path.extname(localPath)) {
       const ext = contentTypeToExt(contentType);
       if (ext) localPath = localPath + ext;

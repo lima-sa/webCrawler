@@ -178,6 +178,53 @@ function patchAndGuardHtml(html: string, sessionId: string): string {
   return guard + "\n" + html;
 }
 
+// Detect the "real" MIME type for a saved asset file.
+// Handles our naming convention where query hashes are inserted before the extension
+// (new: "image_abc123.jpg") as well as the legacy convention where they come after
+// (old: "image.jpg_abc123"). Falls back to Express auto-detection when unknown.
+const MIME_MAP: Record<string, string> = {
+  html: "text/html; charset=utf-8",
+  htm:  "text/html; charset=utf-8",
+  js:   "application/javascript; charset=utf-8",
+  mjs:  "application/javascript; charset=utf-8",
+  cjs:  "application/javascript; charset=utf-8",
+  css:  "text/css; charset=utf-8",
+  json: "application/json",
+  png:  "image/png",
+  jpg:  "image/jpeg",
+  jpeg: "image/jpeg",
+  gif:  "image/gif",
+  webp: "image/webp",
+  avif: "image/avif",
+  svg:  "image/svg+xml",
+  woff2:"font/woff2",
+  woff: "font/woff",
+  ttf:  "font/ttf",
+  otf:  "font/otf",
+  eot:  "application/vnd.ms-fontobject",
+  wasm: "application/wasm",
+  mp4:  "video/mp4",
+  webm: "video/webm",
+  ogg:  "audio/ogg",
+  mp3:  "audio/mpeg",
+  ico:  "image/x-icon",
+  glb:  "model/gltf-binary",
+  gltf: "model/gltf+json",
+  ktx2: "image/ktx2",
+  bin:  "application/octet-stream",
+};
+
+function detectContentType(filePath: string): string {
+  const name = path.basename(filePath);
+  // Match a known extension optionally followed by an underscore-prefixed hash suffix.
+  // Covers both naming conventions:
+  //   new: "image_abc123.jpg"   → ext = "jpg"
+  //   old: "image.jpg_abc123"   → ext = "jpg"  (matched before the _hash)
+  const m = name.match(/\.([a-z0-9]+?)(?:_[A-Za-z0-9\-_]+)?$/i);
+  if (!m) return "";
+  return MIME_MAP[m[1].toLowerCase()] || "";
+}
+
 // Patch JS bundles to suppress SPA-router redirects that escape the viewer.
 // lusion.co's Astro router does: window.location.href=window.location.origin  (on route-not-found)
 // and:                           location.href="https://lusion.co"+pathname+... (hard-coded domain nav)
@@ -204,21 +251,28 @@ function sendHtmlWithGuard(res: any, filePath: string, sessionId: string): void 
     }
   }
 
-  // Patch JS bundles: neutralise navigation calls that break the viewer
-  if (filePath.endsWith(".js")) {
+  // Patch JS bundles: neutralise navigation calls that break the viewer.
+  // Check by both extension AND detectContentType (handles extensionless JS files).
+  const detectedCt = detectContentType(filePath);
+  const isJs = filePath.endsWith(".js") || filePath.endsWith(".mjs") ||
+               detectedCt.includes("javascript");
+  if (isJs) {
     try {
       const raw = fs.readFileSync(filePath, "utf-8");
       const patched = patchJs(raw);
-      if (patched !== raw) {
-        res.setHeader("Content-Type", "application/javascript; charset=utf-8");
-        res.send(patched);
-        return;
-      }
+      res.setHeader("Content-Type", detectedCt || "application/javascript; charset=utf-8");
+      res.send(patched);
+      return;
     } catch {
       // fall through to sendFile
     }
   }
 
+  // For all other asset types, set the Content-Type explicitly so files with
+  // query-hash suffixes in their name (e.g. "photo_abc123.jpg" or legacy
+  // "photo.jpg_abc123") are served with the correct MIME type instead of
+  // application/octet-stream.
+  if (detectedCt) res.setHeader("Content-Type", detectedCt);
   res.sendFile(filePath);
 }
 
