@@ -200,7 +200,12 @@ function localPathToApiUrl(localAbsPath: string, assetsDir: string, sessionId: s
 // Global map: absolute original URL → local abs path (accumulated across all pages in a crawl)
 type AssetMap = Map<string, string>;
 
-async function setupAssetInterception(page: Page, assetsDir: string, globalMap: AssetMap, signal: AbortSignal): Promise<void> {
+const IMAGE_CT_RE = /^image\//i;
+
+async function setupAssetInterception(
+  page: Page, assetsDir: string, globalMap: AssetMap, signal: AbortSignal,
+  onImageCaptured?: () => void
+): Promise<void> {
   page.on("response", async (response: Response) => {
     if (signal.aborted) return;
     try {
@@ -255,6 +260,8 @@ async function setupAssetInterception(page: Page, assetsDir: string, globalMap: 
       for (const origUrl of redirectChain) {
         if (!globalMap.has(origUrl)) globalMap.set(origUrl, localPath);
       }
+      // Real-time image counter: fire callback when a new image asset is captured
+      if (onImageCaptured && IMAGE_CT_RE.test(ct)) onImageCaptured();
     } catch {}
   });
 }
@@ -799,7 +806,8 @@ export async function startCrawl(sessionId: string, startUrl: string, maxDepth: 
         page.setDefaultTimeout(45000);
 
         // ── 1. Hook asset interception BEFORE navigation ───────────────────────
-        await setupAssetInterception(page, assetsDir, globalAssetMap, signal);
+        await setupAssetInterception(page, assetsDir, globalAssetMap, signal,
+          () => { session.imagesDownloaded++; });
 
         // ── 2. Navigate ───────────────────────────────────────────────────────
         addLog(session, "info", "Loading page...", currentUrl, depth);
@@ -865,12 +873,16 @@ export async function startCrawl(sessionId: string, startUrl: string, maxDepth: 
         }
 
         const capturedCount = globalAssetMap.size;
-        session.imagesDownloaded += liveData.images.length;
+        // Count actual captured image files from globalAssetMap (covers CSS backgrounds, Canvas textures etc.)
+        const IMAGE_EXTS = /\.(png|jpe?g|gif|webp|avif|svg|ico|bmp|tiff?|ktx2|exr|hdr|dds|basis)(\?|$)/i;
+        session.imagesDownloaded = [...globalAssetMap.keys()].filter(k => IMAGE_EXTS.test(k)).length;
+        // linksFound: accumulate unique discovered links (liveData.links deduplicated across pages)
+        session.linksFound += liveData.links.length;
         pageEntry.assetsDownloaded = capturedCount;
 
         addLog(
           session, "info",
-          `Captured: ${liveData.links.length} links, ${liveData.images.length} images, ${capturedCount} assets intercepted`,
+          `Captured: ${liveData.links.length} links, ${session.imagesDownloaded} images, ${capturedCount} total assets intercepted`,
           currentUrl, depth
         );
 
