@@ -1,22 +1,26 @@
 openapi: 3.1.0
 info:
-  # Do not change the title, if the title changes, the import paths will be broken
   title: Api
   version: 0.1.0
-  description: API specification
+  description: Web Crawler API
 servers:
   - url: /api
     description: Base API path
 tags:
   - name: health
     description: Health operations
+  - name: crawler
+    description: Crawl operations
+  - name: sessions
+    description: Crawl session management
+  - name: viewer
+    description: Preview saved sites
 paths:
   /healthz:
     get:
       operationId: healthCheck
       tags: [health]
       summary: Health check
-      description: Returns server health status
       responses:
         "200":
           description: Healthy
@@ -24,6 +28,119 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/HealthStatus"
+
+  /crawler/start:
+    post:
+      operationId: startCrawl
+      tags: [crawler]
+      summary: Start a crawl job
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StartCrawlBody"
+      responses:
+        "200":
+          description: Crawl started
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CrawlSession"
+        "400":
+          description: Bad request
+
+  /crawler/stop/{sessionId}:
+    post:
+      operationId: stopCrawl
+      tags: [crawler]
+      summary: Stop a running crawl
+      parameters:
+        - name: sessionId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Stopped
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CrawlSession"
+
+  /crawler/sessions:
+    get:
+      operationId: listSessions
+      tags: [sessions]
+      summary: List all crawl sessions
+      responses:
+        "200":
+          description: Session list
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/CrawlSession"
+
+  /crawler/sessions/{sessionId}:
+    get:
+      operationId: getSession
+      tags: [sessions]
+      summary: Get a single crawl session with log
+      parameters:
+        - name: sessionId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Session detail
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CrawlSessionDetail"
+        "404":
+          description: Not found
+
+  /crawler/sessions/{sessionId}/links:
+    get:
+      operationId: getSessionLinks
+      tags: [sessions]
+      summary: Get the link index for a session
+      parameters:
+        - name: sessionId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Link index
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LinkIndex"
+        "404":
+          description: Not found
+
+  /viewer/sessions:
+    get:
+      operationId: listViewerSessions
+      tags: [viewer]
+      summary: List sessions available for preview
+      responses:
+        "200":
+          description: Sessions list
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/CrawlSession"
+
 components:
   schemas:
     HealthStatus:
@@ -34,3 +151,136 @@ components:
       required:
         - status
 
+    StartCrawlBody:
+      type: object
+      properties:
+        url:
+          type: string
+          description: Starting URL to crawl
+        depth:
+          type: integer
+          description: Maximum crawl depth (default 5)
+        outputDir:
+          type: ["string", "null"]
+          description: Optional output directory path
+      required:
+        - url
+
+    CrawlSession:
+      type: object
+      properties:
+        id:
+          type: string
+        url:
+          type: string
+        depth:
+          type: integer
+        status:
+          type: string
+          enum: [pending, running, completed, stopped, error]
+        startedAt:
+          type: string
+        completedAt:
+          type: ["string", "null"]
+        outputDir:
+          type: string
+        pagesCrawled:
+          type: integer
+        imagesDownloaded:
+          type: integer
+        linksFound:
+          type: integer
+        error:
+          type: ["string", "null"]
+      required:
+        - id
+        - url
+        - depth
+        - status
+        - startedAt
+        - completedAt
+        - outputDir
+        - pagesCrawled
+        - imagesDownloaded
+        - linksFound
+        - error
+
+    CrawlSessionDetail:
+      allOf:
+        - $ref: "#/components/schemas/CrawlSession"
+        - type: object
+          properties:
+            log:
+              type: array
+              items:
+                $ref: "#/components/schemas/LogEntry"
+          required:
+            - log
+
+    LogEntry:
+      type: object
+      properties:
+        time:
+          type: string
+        level:
+          type: string
+          enum: [info, warn, error]
+        message:
+          type: string
+        url:
+          type: ["string", "null"]
+        depth:
+          type: ["integer", "null"]
+      required:
+        - time
+        - level
+        - message
+        - url
+        - depth
+
+    LinkIndex:
+      type: object
+      properties:
+        sessionId:
+          type: string
+        baseUrl:
+          type: string
+        pages:
+          type: array
+          items:
+            $ref: "#/components/schemas/PageEntry"
+      required:
+        - sessionId
+        - baseUrl
+        - pages
+
+    PageEntry:
+      type: object
+      properties:
+        url:
+          type: string
+        localPath:
+          type: string
+        depth:
+          type: integer
+        links:
+          type: array
+          items:
+            type: string
+        images:
+          type: array
+          items:
+            type: string
+        status:
+          type: string
+          enum: [success, error, skipped]
+        error:
+          type: ["string", "null"]
+      required:
+        - url
+        - localPath
+        - depth
+        - links
+        - images
+        - status
+        - error
