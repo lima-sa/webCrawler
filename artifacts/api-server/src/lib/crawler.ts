@@ -143,13 +143,42 @@ function shouldCapture(url: string, ct: string): boolean {
   return ASSET_CT.some((t) => ct.includes(t));
 }
 
-function urlToLocalPath(assetUrl: string, assetsDir: string): string {
+// Derive a file extension from a Content-Type header value
+function contentTypeToExt(ct: string): string {
+  if (!ct) return "";
+  if (ct.includes("javascript") || ct.includes("ecmascript")) return ".js";
+  if (ct.includes("css"))    return ".css";
+  if (ct.includes("json") && !ct.includes("ld+json")) return ".json";
+  if (ct.includes("html"))   return ".html";
+  if (ct.includes("webp"))   return ".webp";
+  if (ct.includes("png"))    return ".png";
+  if (ct.includes("jpeg") || ct.includes("jpg")) return ".jpg";
+  if (ct.includes("gif"))    return ".gif";
+  if (ct.includes("svg"))    return ".svg";
+  if (ct.includes("woff2"))  return ".woff2";
+  if (ct.includes("woff"))   return ".woff";
+  if (ct.includes("ttf"))    return ".ttf";
+  if (ct.includes("wasm"))   return ".wasm";
+  if (ct.includes("mp4"))    return ".mp4";
+  if (ct.includes("webm"))   return ".webm";
+  if (ct.includes("ogg"))    return ".ogg";
+  if (ct.includes("mp3") || ct.includes("mpeg")) return ".mp3";
+  return "";
+}
+
+function urlToLocalPath(assetUrl: string, assetsDir: string, contentType = ""): string {
   try {
     const u = new URL(assetUrl);
     let pathname = u.pathname.replace(/^\//, "");
     if (!pathname) pathname = "_root";
     const qhash = u.search ? "_" + Buffer.from(u.search).toString("base64url").slice(0, 8) : "";
-    return path.join(assetsDir, u.hostname, pathname + qhash);
+    let localPath = path.join(assetsDir, u.hostname, pathname + qhash);
+    // Append correct extension if the file has none (e.g. /gtag/js?id=...)
+    if (contentType && !path.extname(localPath)) {
+      const ext = contentTypeToExt(contentType);
+      if (ext) localPath = localPath + ext;
+    }
+    return localPath;
   } catch { return path.join(assetsDir, "misc", Math.random().toString(36).slice(2)); }
 }
 
@@ -172,7 +201,9 @@ async function setupAssetInterception(page: Page, assetsDir: string, globalMap: 
       if (!shouldCapture(url, ct)) return;
       if (globalMap.has(url)) return; // already captured
 
-      const localPath = urlToLocalPath(url, assetsDir);
+      // Compute local path — add extension from Content-Type if URL has none
+      const localPath = urlToLocalPath(url, assetsDir, ct);
+
       if (fs.existsSync(localPath)) { globalMap.set(url, localPath); return; }
 
       const body = await response.body().catch(() => null);
@@ -184,6 +215,103 @@ async function setupAssetInterception(page: Page, assetsDir: string, globalMap: 
       globalMap.set(url, localPath);
     } catch {}
   });
+}
+
+// ─── Post-crawl URL rewriting (CSS / JS / text files) ─────────────────────────
+
+function escapeRegex(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+// Rewrite url(...) references in a CSS file to local API paths.
+// Handles both relative and absolute URLs by resolving against the CSS file's original URL.
+function rewriteCssUrls(
+  css: string,
+  cssOriginalUrl: string,
+  globalMap: AssetMap,
+  assetsDir: string,
+  sessionId: string
+): string {
+  return css.replace(/url\(\s*(['"]?)([^'")\s]+)\1\s*\)/g, (match, quote, rawUrl) => {
+    if (rawUrl.startsWith("data:") || rawUrl.startsWith("blob:")) return match;
+    // Resolve relative URL against the CSS file's original origin
+    const full = normalizeUrl(rawUrl, cssOriginalUrl);
+    if (!full) return match;
+    const localPath = globalMap.get(full);
+    if (!localPath) return match;
+    const apiUrl = localPathToApiUrl(localPath, assetsDir, sessionId);
+    return `url('${apiUrl}')`;
+  });
+}
+
+const BINARY_EXTS = /\.(png|jpe?g|gif|webp|avif|ico|woff2?|ttf|otf|eot|wasm|glb|gltf|bin|mp4|webm|ogg|mp3|ktx2?|basis|exr|hdr|dds|3ds|fbx|obj|pdf|zip)$/i;
+
+// Rewrite all captured URLs found as string literals inside a text (JS/CSS/JSON) file.
+// Uses a single combined regex pass — O(fileSize) regardless of how many URLs exist.
+function rewriteTextUrls(
+  text: string,
+  globalMap: AssetMap,
+  assetsDir: string,
+  sessionId: string
+): string {
+  const entries: [string, string][] = [];
+  for (const [originalUrl, localAbsPath] of globalMap) {
+    if (!fs.existsSync(localAbsPath)) continue;
+    const apiUrl = localPathToApiUrl(localAbsPath, assetsDir, sessionId);
+    entries.push([originalUrl, apiUrl]);
+  }
+  if (entries.length === 0) return text;
+
+  // Sort longest-first so more-specific URLs are matched before prefix URLs
+  entries.sort((a, b) => b[0].length - a[0].length);
+
+  const lookupMap = new Map(entries);
+  const pattern = new RegExp(entries.map(([u]) => escapeRegex(u)).join("|"), "g");
+  return text.replace(pattern, (match) => lookupMap.get(match) ?? match);
+}
+
+// Run after all pages are crawled: rewrite saved CSS/JS asset files in-place.
+// This makes the site work via direct local server requests, no SW required for known assets.
+function rewriteSavedAssets(
+  globalMap: AssetMap,
+  assetsDir: string,
+  sessionId: string,
+  log: (msg: string) => void
+): void {
+  let cssCount = 0, textCount = 0, skipped = 0;
+
+  for (const [originalUrl, localAbsPath] of globalMap) {
+    if (!fs.existsSync(localAbsPath)) { skipped++; continue; }
+    // Skip binary formats — safe to check by extension
+    if (BINARY_EXTS.test(localAbsPath)) { skipped++; continue; }
+
+    const isCss = localAbsPath.endsWith(".css");
+
+    try {
+      const original = fs.readFileSync(localAbsPath, "utf-8");
+      let rewritten: string;
+
+      if (isCss) {
+        // CSS: rewrite url() (handles relative + absolute) then also replace any remaining absolute URLs
+        rewritten = rewriteCssUrls(original, originalUrl, globalMap, assetsDir, sessionId);
+        rewritten = rewriteTextUrls(rewritten, globalMap, assetsDir, sessionId);
+        if (rewritten !== original) cssCount++;
+      } else {
+        // JS / JSON / other text: replace absolute URL string literals
+        rewritten = rewriteTextUrls(original, globalMap, assetsDir, sessionId);
+        if (rewritten !== original) textCount++;
+      }
+
+      if (rewritten !== original) {
+        fs.writeFileSync(localAbsPath, rewritten, "utf-8");
+      }
+    } catch {
+      // Non-UTF-8 or I/O error — treat as binary, skip
+      skipped++;
+    }
+  }
+
+  log(`URL rewriting complete: ${cssCount} CSS + ${textCount} JS/text files rewritten to local paths (${skipped} binary/skipped)`);
 }
 
 // ─── Service Worker generation ─────────────────────────────────────────────────
@@ -713,21 +841,33 @@ export async function startCrawl(sessionId: string, startUrl: string, maxDepth: 
       );
     }
 
-    // ── 12. Generate Service Worker with COMPLETE asset map ───────────────────
-    // After all pages crawled, we have the full globalAssetMap — generate sw.js
+    // ── 12. Generate Service Worker with COMPLETE asset map (safety-net fallback) ─
+    // After all pages crawled, we have the full globalAssetMap — generate sw.js.
+    // SW now acts as a secondary fallback for any dynamically-constructed URLs
+    // that were not statically rewritten in step 13.
     const swContent = generateServiceWorker(sessionId, globalAssetMap, assetsDir, baseOrigin);
     const swPath = path.join(outputDir, "sw.js");
     fs.writeFileSync(swPath, swContent, "utf-8");
 
     const swSize = Math.round(swContent.length / 1024);
-    addLog(session, "info", `Service Worker generated: sw.js (${swSize}KB, ${globalAssetMap.size} assets in cache map)`);
+    addLog(session, "info", `Service Worker (fallback) generated: sw.js (${swSize}KB, ${globalAssetMap.size} assets)`);
+
+    // ── 13. Rewrite URL strings in ALL saved CSS/JS files → local API paths ──
+    // Primary mechanism: asset files now reference each other via /api/viewer/...
+    // paths directly — no SW required for any URL that was statically captured.
+    if (!signal.aborted) {
+      addLog(session, "info", `Rewriting URLs in ${globalAssetMap.size} saved CSS/JS files to local paths...`);
+      rewriteSavedAssets(globalAssetMap, assetsDir, sessionId, (msg) =>
+        addLog(session, "info", msg)
+      );
+    }
 
     if (signal.aborted) {
       addLog(session, "warn", "Crawl stopped by user");
       session.status = "stopped";
     } else {
       addLog(session, "info", `Crawl complete — ${session.pagesCrawled} pages, ${globalAssetMap.size} total assets saved`);
-      addLog(session, "info", "Opening the saved site will run JS/Three.js/WebGL locally via Service Worker");
+      addLog(session, "info", "CSS/JS assets rewritten to local paths; SW provides fallback for dynamic URLs");
       session.status = "completed";
     }
   } catch (err: any) {
