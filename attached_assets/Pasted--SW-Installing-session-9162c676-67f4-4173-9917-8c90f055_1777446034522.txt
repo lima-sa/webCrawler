@@ -1,0 +1,40 @@
+[SW] Installing — session 9162c676-67f4-4173-9917-8c90f0553c3d
+sw.js:136 [SW] Active — intercepting all fetches for session 9162c676-67f4-4173-9917-8c90f0553c3d
+site.webmanifest:1 Manifest: Line: 1, column: 1, Syntax error.
+9162c676-67f4-4173-9917-8c90f0553c3d:188 [CrawlViewer] SW registered, scope: https://46129b48-78a4-4c6e-8683-3598afc9504d-00-1gpq9o4sgg3dv.worf.replit.dev/api/viewer/site/9162c676-67f4-4173-9917-8c90f0553c3d/
+9162c676-67f4-4173-9917-8c90f0553c3d:199 [CrawlViewer] SW already active — assets served locally
+hoisted.CJiXW_YI.js:3861 route not found for path: api/viewer/site/9162c676-67f4-4173-9917-8c90f0553c3d
+setTarget @ hoisted.CJiXW_YI.js:3861
+_createRoute @ hoisted.CJiXW_YI.js:3861
+_onStatePop @ hoisted.CJiXW_YI.js:3861
+setPath @ hoisted.CJiXW_YI.js:3861
+setUrl @ hoisted.CJiXW_YI.js:3861
+init @ hoisted.CJiXW_YI.js:3861
+preRun @ hoisted.CJiXW_YI.js:4186
+(anonymous) @ hoisted.CJiXW_YI.js:4186
+hoisted.CJiXW_YI.js:3861 Uncaught TypeError: Cannot read properties of null (reading 'target')
+    at Route.setTarget (hoisted.CJiXW_YI.js:3861:8778)
+    at RouteManager._createRoute (hoisted.CJiXW_YI.js:3861:9346)
+    at RouteManager._onStatePop (hoisted.CJiXW_YI.js:3861:11496)
+    at RouteManager.setPath (hoisted.CJiXW_YI.js:3861:11251)
+    at RouteManager.setUrl (hoisted.CJiXW_YI.js:3861:11109)
+    at RouteManager.init (hoisted.CJiXW_YI.js:3861:9182)
+    at preRun (hoisted.CJiXW_YI.js:4186:14144)
+    at hoisted.CJiXW_YI.js:4186:16522
+setTarget @ hoisted.CJiXW_YI.js:3861
+_createRoute @ hoisted.CJiXW_YI.js:3861
+_onStatePop @ hoisted.CJiXW_YI.js:3861
+setPath @ hoisted.CJiXW_YI.js:3861
+setUrl @ hoisted.CJiXW_YI.js:3861
+init @ hoisted.CJiXW_YI.js:3861
+preRun @ hoisted.CJiXW_YI.js:4186
+(anonymous) @ hoisted.CJiXW_YI.js:4186
+content.js:114 Uncaught ReferenceError: safari is not defined
+    at content.js:114:35
+(anonymous) @ content.js:114
+content.js:114 Uncaught ReferenceError: safari is not defined
+    at content.js:114:35
+(anonymous) @ content.js:114
+chrome-extension://invalid/:1  Failed to load resource: net::ERR_FAILED
+chrome-extension://invalid/:1  Failed to load resource: net::ERR_FAILED
+site.webmanifest:1 Manifest: Line: 1, column: 1, Syntax error.

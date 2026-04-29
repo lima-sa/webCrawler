@@ -154,21 +154,30 @@ function patchAndGuardHtml(
     }
 
     // ── 2. Spoof window.location so SPA routers see the site root ──────────
-    try {
-      Object.defineProperty(window.location, 'pathname', { get: function() { return '/'; }, configurable: true });
-      Object.defineProperty(window.location, 'href', {
-        get: function() { return ${JSON.stringify(siteOrigin + "/")}; },
-        configurable: true
-      });
-      Object.defineProperty(window.location, 'origin', {
-        get: function() { return ${JSON.stringify(siteOrigin)}; },
-        configurable: true
-      });
-      Object.defineProperty(window.location, 'hostname', {
-        get: function() { return ${JSON.stringify(new URL(siteOrigin).hostname)}; },
-        configurable: true
-      });
-    } catch(e2) {}
+    // Chrome does NOT allow redefining properties on the window.location instance —
+    // Object.defineProperty(window.location, 'pathname', …) silently fails or throws.
+    // Patching Location.prototype works reliably in all modern browsers.
+    (function() {
+      var _so = ${JSON.stringify(siteOrigin)};
+      var _sh = ${JSON.stringify(new URL(siteOrigin).hostname)};
+      var _props = {
+        pathname: { get: function() { return '/'; } },
+        href:     { get: function() { return _so + '/'; },
+                    set: function(v) { /* block navigations away from viewer */ } },
+        origin:   { get: function() { return _so; } },
+        hostname: { get: function() { return _sh; } },
+        host:     { get: function() { return _sh; } },
+        protocol: { get: function() { return 'https:'; } },
+        search:   { get: function() { return ''; } },
+        hash:     { get: function() { return ''; } },
+      };
+      for (var _p in _props) {
+        try {
+          Object.defineProperty(Location.prototype, _p,
+            Object.assign({ configurable: true }, _props[_p]));
+        } catch(e2) {}
+      }
+    })();
 
     // ── 3. Block navigation methods ────────────────────────────────────────
     try { window.location.assign  = function() {}; } catch(e3) {}
