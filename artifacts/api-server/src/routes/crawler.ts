@@ -374,7 +374,9 @@ function patchJs(src: string, sessionId?: string, capturedOrigins: string[] = []
   // Pattern 1: route-not-found redirect to origin root
   src = src.replace(/window\.location\.href\s*=\s*window\.location\.origin/g, "void 0");
   // Pattern 2: hard-coded external domain redirect
-  src = src.replace(/location\.href\s*=\s*["']https?:\/\/[^"']+["']\s*\+\s*window\.location\.pathname[^,;)]*/g, "void 0");
+  // Match the full "window.location.href=..." so the replacement "void 0" doesn't leave
+  // a dangling "window." prefix that creates a SyntaxError ("window.void 0").
+  src = src.replace(/(?:window\.)?location\.href\s*=\s*["']https?:\/\/[^"']+["']\s*\+\s*window\.location\.pathname[^,;)]*/g, "void 0");
 
   // Pattern 3 (runs BEFORE Pattern 4 origin-string replacement):
   // Unconditionally initialize CDN_PATH variables — remove hostname-conditional guard.
