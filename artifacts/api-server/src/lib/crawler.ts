@@ -46,7 +46,9 @@ export interface CrawlSessionData {
 
 // ─── Session store (persistent) ───────────────────────────────────────────────
 
-const CRAWLED_SITES_DIR = path.join(os.homedir(), "crawled-sites");
+const CRAWLED_SITES_DIR = path.resolve(
+  process.env.SITE_CRAWLER_DATA_DIR?.trim() || path.join(os.homedir(), "crawled-sites"),
+);
 const SESSIONS_INDEX_FILE = path.join(CRAWLED_SITES_DIR, "_sessions_index.json");
 
 const sessions = new Map<string, CrawlSessionData>();
@@ -67,6 +69,9 @@ function loadPersistedSessions() {
       if (s.status === "running" || s.status === "pending") {
         s.status = "stopped";
         s.completedAt = s.completedAt ?? new Date().toISOString();
+      }
+      if (typeof s.outputDir === "string") {
+        s.outputDir = path.resolve(s.outputDir.trim());
       }
       sessions.set(s.id, s);
     }
@@ -134,8 +139,8 @@ function isSameDomain(url: string, base: string): boolean {
 
 // ─── Asset interception ────────────────────────────────────────────────────────
 
-const ASSET_EXT = /\.(js|mjs|cjs|css|png|jpg|jpeg|gif|webp|svg|avif|woff|woff2|ttf|otf|eot|wasm|glb|gltf|bin|mp4|webm|ogg|mp3|json|ico|ktx2|basis|exr|hdr|dds|3ds|fbx|obj|mtl)(\?.*)?$/i;
-const ASSET_CT = ["javascript", "ecmascript", "css", "image/", "font/", "application/font", "application/wasm", "model/", "application/octet-stream", "application/json"];
+const ASSET_EXT = /\.(js|mjs|cjs|css|png|jpg|jpeg|gif|webp|svg|avif|woff|woff2|ttf|otf|eot|wasm|glb|gltf|bin|mp4|webm|ogg|mp3|json|webmanifest|ico|ktx2|basis|exr|hdr|dds|3ds|fbx|obj|mtl)(\?.*)?$/i;
+const ASSET_CT = ["javascript", "ecmascript", "css", "image/", "font/", "application/font", "application/wasm", "model/", "application/octet-stream", "application/json", "application/manifest+json"];
 
 function shouldCapture(url: string, ct: string): boolean {
   if (!url || url.startsWith("data:") || url.startsWith("blob:") || url.startsWith("chrome-extension:")) return false;
@@ -464,9 +469,6 @@ async function serveLocal(localApiUrl, originalUrl) {
 // ─── SW registration injection ─────────────────────────────────────────────────
 
 function injectSwRegistration(html: string, sessionId: string): string {
-  const swUrl = `/api/viewer/site/${sessionId}/sw.js`;
-  const scope = `/api/viewer/site/${sessionId}/`;
-
   const script = `<script>
 (function() {
   /* ── Parent-frame isolation guard ───────────────────────────────────────
@@ -482,30 +484,16 @@ function injectSwRegistration(html: string, sessionId: string): string {
     }
   } catch(e) { /* ignore — already non-configurable in strict sandbox */ }
 
-  /* ── Service Worker registration ──────────────────────────────────────── */
-  if (!('serviceWorker' in navigator)) {
-    console.warn('[CrawlViewer] Service workers not supported');
-    return;
-  }
-  navigator.serviceWorker.register(${JSON.stringify(swUrl)}, {
-    scope: ${JSON.stringify(scope)},
-  }).then(function(reg) {
-    console.log('[CrawlViewer] SW registered, scope:', reg.scope);
-    var sw = reg.installing || reg.waiting;
-    if (sw) {
-      // First visit: SW just installed — reload so it takes control
-      sw.addEventListener('statechange', function() {
-        if (this.state === 'activated') {
-          console.log('[CrawlViewer] SW activated — reloading for full offline support');
-          window.location.reload();
-        }
+  /* ── Service Worker disabled for compatibility ────────────────────────── */
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.getRegistrations().then(function(regs) {
+      regs.forEach(function(r) {
+        var scope = String(r.scope || '');
+        if (scope.indexOf('/api/viewer/site/') !== -1) r.unregister();
       });
-    } else {
-      console.log('[CrawlViewer] SW already active — assets served locally');
-    }
-  }).catch(function(err) {
-    console.warn('[CrawlViewer] SW registration failed:', err);
-  });
+      console.log('[CrawlViewer] SW disabled for viewer');
+    }).catch(function() {});
+  }
 })();
 </script>`;
 
@@ -553,7 +541,7 @@ function rewriteHtmlAssets(
     if (u) $(el).attr("href", u);
   });
 
-  // Rewrite srcset value: keep only captured entries; if none remain, remove attr (browser uses src)
+  // Rewrite srcset value: keep non-captured entries unchanged.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   function rewriteSrcset(el: any): void {
     const srcset = $(el).attr("srcset");
@@ -561,10 +549,9 @@ function rewriteHtmlAssets(
     const rw = srcset.split(",").map((part) => {
       const [url, ...rest] = part.trim().split(/\s+/);
       const lu = localApiUrl(url);
-      return lu ? [lu, ...rest].join(" ") : null; // null = entry not captured → drop it
+      return lu ? [lu, ...rest].join(" ") : part.trim();
     }).filter(Boolean) as string[];
     if (rw.length > 0) $(el).attr("srcset", rw.join(", "));
-    else $(el).removeAttr("srcset"); // all entries missing → browser falls back to src
   }
 
   // <img src / srcset / data-src>
@@ -580,10 +567,9 @@ function rewriteHtmlAssets(
           const rw = v.split(",").map((part) => {
             const [url2, ...rest] = part.trim().split(/\s+/);
             const lu = localApiUrl(url2);
-            return lu ? [lu, ...rest].join(" ") : null;
+            return lu ? [lu, ...rest].join(" ") : part.trim();
           }).filter(Boolean) as string[];
           if (rw.length > 0) $(el).attr(attr, rw.join(", "));
-          else $(el).removeAttr(attr);
         } else {
           const u2 = localApiUrl(v); if (u2) $(el).attr(attr, u2);
         }
@@ -718,6 +704,29 @@ async function extractLiveData(page: Page, pageUrl: string, baseUrl: string): Pr
   }, { pageUrl, baseUrl });
 }
 
+function extractLinksFromHtml(html: string, pageUrl: string, baseUrl: string): string[] {
+  const $ = cheerio.load(html);
+  const links = new Set<string>();
+
+  function collect(raw: string | undefined): void {
+    if (!raw) return;
+    const full = normalizeUrl(raw.trim(), pageUrl);
+    if (!full) return;
+    if (!isSameDomain(full, baseUrl)) return;
+    links.add(full);
+  }
+
+  // Standard links
+  $("[href]").each((_, el) => collect($(el).attr("href")));
+
+  // Common custom attributes used by JS/animation-heavy sites
+  for (const attr of ["data-href", "data-url", "data-link", "data-to"]) {
+    $(`[${attr}]`).each((_, el) => collect($(el).attr(attr)));
+  }
+
+  return [...links];
+}
+
 // ─── Scroll to trigger lazy load ──────────────────────────────────────────────
 
 async function scrollAndWait(page: Page): Promise<void> {
@@ -754,6 +763,27 @@ export async function startCrawl(sessionId: string, startUrl: string, maxDepth: 
 
   const baseOrigin = (() => { try { return new URL(startUrl).origin; } catch { return ""; } })();
 
+  // lusion.co (any subdomain): single-page capture only — stable WebGL/animations like pre–multi-page crawl.
+  const startHost = (() => {
+    try {
+      return new URL(startUrl).hostname.toLowerCase();
+    } catch {
+      return "";
+    }
+  })();
+  const isLusionSite =
+    startHost === "lusion.co" || startHost.endsWith(".lusion.co");
+  const crawlMaxDepth = isLusionSite ? 0 : maxDepth;
+  if (isLusionSite) {
+    addLog(
+      session,
+      "info",
+      `lusion.co: single-page mode (internal links skipped; requested depth ${maxDepth})`,
+      startUrl,
+      0,
+    );
+  }
+
   let browser: Browser | null = null;
   let context: BrowserContext | null = null;
 
@@ -781,15 +811,15 @@ export async function startCrawl(sessionId: string, startUrl: string, maxDepth: 
     const internalPageMap = new Map<string, string>(); // url → htmlFilename
     const queue: Array<{ url: string; depth: number }> = [{ url: startUrl, depth: 0 }];
 
-    addLog(session, "info", `BFS crawl started: ${startUrl} (max depth: ${maxDepth})`, startUrl, 0);
+    addLog(session, "info", `BFS crawl started: ${startUrl} (max depth: ${crawlMaxDepth})`, startUrl, 0);
 
     while (queue.length > 0 && !signal.aborted) {
       const { url: currentUrl, depth } = queue.shift()!;
       if (visited.has(currentUrl)) continue;
-      if (depth > maxDepth) continue;
+      if (depth > crawlMaxDepth) continue;
       visited.add(currentUrl);
 
-      addLog(session, "info", `[depth ${depth}/${maxDepth}] → ${currentUrl}`, currentUrl, depth);
+      addLog(session, "info", `[depth ${depth}/${crawlMaxDepth}] → ${currentUrl}`, currentUrl, depth);
 
       const pageSlug = sanitizeFilename(currentUrl);
       const htmlFilename = (pageSlug === "index" || !pageSlug) ? "index.html" : `${pageSlug}.html`;
@@ -859,13 +889,18 @@ export async function startCrawl(sessionId: string, startUrl: string, maxDepth: 
         const html = await page.content();
         await page.close();
 
+        // Some highly-animated sites keep internal routes in attributes/templates
+        // that are not always exposed through live anchor traversal.
+        const htmlLinks = extractLinksFromHtml(html, currentUrl, startUrl);
+        const mergedLinks = [...new Set([...liveData.links, ...htmlLinks])];
+
         // ── 9. BFS enqueue ────────────────────────────────────────────────────
-        session.linksFound += liveData.links.length;
-        pageEntry.links = liveData.links;
+        session.linksFound += mergedLinks.length;
+        pageEntry.links = mergedLinks;
         pageEntry.images = liveData.images;
 
-        if (depth < maxDepth) {
-          for (const link of liveData.links) {
+        if (!isLusionSite && depth < crawlMaxDepth) {
+          for (const link of mergedLinks) {
             if (!visited.has(link) && isSameDomain(link, startUrl)) {
               queue.push({ url: link, depth: depth + 1 });
             }
@@ -876,13 +911,11 @@ export async function startCrawl(sessionId: string, startUrl: string, maxDepth: 
         // Count actual captured image files from globalAssetMap (covers CSS backgrounds, Canvas textures etc.)
         const IMAGE_EXTS = /\.(png|jpe?g|gif|webp|avif|svg|ico|bmp|tiff?|ktx2|exr|hdr|dds|basis)(\?|$)/i;
         session.imagesDownloaded = [...globalAssetMap.keys()].filter(k => IMAGE_EXTS.test(k)).length;
-        // linksFound: accumulate unique discovered links (liveData.links deduplicated across pages)
-        session.linksFound += liveData.links.length;
         pageEntry.assetsDownloaded = capturedCount;
 
         addLog(
           session, "info",
-          `Captured: ${liveData.links.length} links, ${session.imagesDownloaded} images, ${capturedCount} total assets intercepted`,
+          `Captured: ${mergedLinks.length} links, ${session.imagesDownloaded} images, ${capturedCount} total assets intercepted`,
           currentUrl, depth
         );
 

@@ -1,5 +1,6 @@
 import { Router, type IRouter } from "express";
 import express from "express";
+import * as cheerio from "cheerio";
 import * as path from "path";
 import * as fs from "fs";
 import * as os from "os";
@@ -14,6 +15,40 @@ import {
 import { StartCrawlBody, StopCrawlParams, GetSessionParams, GetSessionLinksParams } from "@workspace/api-zod";
 
 const router: IRouter = Router();
+
+/** Session index + viewer pointer layout (override with SITE_CRAWLER_DATA_DIR — not tied to repo root). */
+const CRAWLED_SITES_DIR = path.resolve(
+  process.env.SITE_CRAWLER_DATA_DIR?.trim() || path.join(os.homedir(), "crawled-sites"),
+);
+
+/**
+ * One absolute directory per session: persisted `outputDir`, or `.viewer-root.json` pointer, or default layout.
+ * Viewer always reads files under this path only — no multi-root / prefix checks.
+ */
+function resolveSessionOutputRoot(sessionId: string): string | null {
+  const session = getSession(sessionId);
+  const fromSession = session?.outputDir ? path.resolve(session.outputDir.trim()) : null;
+  const defaultDir = path.resolve(path.join(CRAWLED_SITES_DIR, sessionId));
+  const pointerPath = path.join(defaultDir, ".viewer-root.json");
+
+  let fromPointer: string | null = null;
+  if (fs.existsSync(pointerPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(pointerPath, "utf8")) as { root?: string };
+      if (typeof parsed.root === "string") {
+        const r = path.resolve(parsed.root.trim());
+        if (fs.existsSync(r)) fromPointer = r;
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  if (fromSession && fs.existsSync(fromSession)) return fromSession;
+  if (fromPointer) return fromPointer;
+  if (fs.existsSync(defaultDir)) return defaultDir;
+  return fromSession;
+}
 
 router.post("/crawler/start", async (req, res): Promise<void> => {
   const parsed = StartCrawlBody.safeParse(req.body);
@@ -30,12 +65,22 @@ router.post("/crawler/start", async (req, res): Promise<void> => {
   }
 
   const sessionId = randomUUID();
-  const outDir = outputDir?.trim() || path.join(os.homedir(), "crawled-sites", sessionId);
+  const defaultSessionDir = path.resolve(path.join(CRAWLED_SITES_DIR, sessionId));
+  const resolvedOut = path.resolve(outputDir?.trim() || path.join(CRAWLED_SITES_DIR, sessionId));
 
-  const session = createSession(sessionId, normalizedUrl, depth, outDir);
+  if (resolvedOut !== defaultSessionDir) {
+    fs.mkdirSync(defaultSessionDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(defaultSessionDir, ".viewer-root.json"),
+      JSON.stringify({ root: resolvedOut }, null, 2),
+      "utf-8",
+    );
+  }
+
+  const session = createSession(sessionId, normalizedUrl, depth, resolvedOut);
   session.status = "running";
 
-  startCrawl(sessionId, normalizedUrl, depth, outDir).catch((err) => {
+  startCrawl(sessionId, normalizedUrl, depth, resolvedOut).catch((err) => {
     req.log.error({ err, sessionId }, "Crawl failed");
   });
 
@@ -130,6 +175,15 @@ function patchAndGuardHtml(
   capturedOrigins: string[] = [],
 ): string {
   if (html.includes("__scrapeterm_guard")) return html; // already present
+  const isLusion = siteOrigin.includes("lusion.co");
+  if (isLusion) {
+    const viewerBase = `/api/viewer/site/${sessionId}/`;
+    if (/<base[^>]*href=/i.test(html)) {
+      html = html.replace(/<base[^>]*href=["'][^"']*["'][^>]*>/i, `<base href="${viewerBase}">`);
+    } else if (/<head[\s>]/i.test(html)) {
+      html = html.replace(/(<head[^>]*>)/i, `$1<base href="${viewerBase}">`);
+    }
+  }
 
   // Build origin → local-assets-path map for the fetch/XHR proxy
   const originsMapEntries = capturedOrigins.map((origin) => {
@@ -146,6 +200,8 @@ function patchAndGuardHtml(
 /* SCRAPE_TERM: saved-site isolation guard */
 (function() {
   try {
+    var __stIsLusion = ${JSON.stringify(isLusion)};
+    var __stSiteOrigin = ${JSON.stringify(siteOrigin)};
     // ── 1. Parent-frame isolation ──────────────────────────────────────────
     if (window.self !== window.top) {
       var _self = window.self;
@@ -153,50 +209,55 @@ function patchAndGuardHtml(
       Object.defineProperty(window, 'parent', { get: function() { return _self; }, configurable: true });
     }
 
-    // ── 2. Spoof window.location so SPA routers see the site root ──────────
-    // Chrome does NOT allow redefining properties on the window.location instance —
-    // Object.defineProperty(window.location, 'pathname', …) silently fails or throws.
-    // Patching Location.prototype works reliably in all modern browsers.
-    (function() {
-      var _so = ${JSON.stringify(siteOrigin)};
-      var _sh = ${JSON.stringify(new URL(siteOrigin).hostname)};
-      var _props = {
-        pathname: { get: function() { return '/'; } },
-        href:     { get: function() { return _so + '/'; },
-                    set: function(v) { /* block navigations away from viewer */ } },
-        origin:   { get: function() { return _so; } },
-        hostname: { get: function() { return _sh; } },
-        host:     { get: function() { return _sh; } },
-        protocol: { get: function() { return 'https:'; } },
-        search:   { get: function() { return ''; } },
-        hash:     { get: function() { return ''; } },
-      };
-      for (var _p in _props) {
+    // ── 2. Lusion-specific router compatibility ────────────────────────────
+    if (__stIsLusion) {
+      // Lusion's router expects root-origin pathname and crashes on /api/viewer/site/{id}.
+      (function() {
+        var _so = ${JSON.stringify(siteOrigin)};
+        var _sh = ${JSON.stringify(new URL(siteOrigin).hostname)};
+        var _props = {
+          pathname: { get: function() { return '/'; } },
+          href:     { get: function() { return _so + '/'; },
+                      set: function(v) { /* block navigations away from viewer */ } },
+          origin:   { get: function() { return _so; } },
+          hostname: { get: function() { return _sh; } },
+          host:     { get: function() { return _sh; } },
+          protocol: { get: function() { return 'https:'; } },
+          search:   { get: function() { return ''; } },
+          hash:     { get: function() { return ''; } },
+        };
+        for (var _p in _props) {
+          try {
+            Object.defineProperty(Location.prototype, _p,
+              Object.assign({ configurable: true }, _props[_p]));
+          } catch(e2) {}
+        }
+      })();
+      if (String(window.location.pathname || '').indexOf('/api/viewer/site/') === 0) {
         try {
-          Object.defineProperty(Location.prototype, _p,
-            Object.assign({ configurable: true }, _props[_p]));
-        } catch(e2) {}
+          history.replaceState(history.state, '', '/');
+          Object.defineProperty(Location.prototype, 'pathname', { get: function() { return '/'; }, configurable: true });
+          Object.defineProperty(Location.prototype, 'origin', { get: function() { return __stSiteOrigin; }, configurable: true });
+        } catch(e4) {}
       }
-    })();
 
-    // ── 3. Block navigation methods ────────────────────────────────────────
-    try { window.location.assign  = function() {}; } catch(e3) {}
-    try { window.location.replace = function() {}; } catch(e3) {}
-
-    // ── 4. history guard — block non-viewer pushState/replaceState ─────────
-    var _push    = history.pushState.bind(history);
-    var _replace = history.replaceState.bind(history);
-    function isViewerPath(p) {
-      return !p || p === '/' || p.startsWith('/api/viewer/site/') || p.startsWith('#');
+      // Block escape navigation only for lusion path-fix mode.
+      try { window.location.assign  = function() {}; } catch(e3) {}
+      try { window.location.replace = function() {}; } catch(e3) {}
+      var _push    = history.pushState.bind(history);
+      var _replace = history.replaceState.bind(history);
+      function isViewerPath(p) {
+        return !p || p === '/' || p.startsWith('/api/viewer/site/') || p.startsWith('#');
+      }
+      history.pushState    = function(st,ti,url) {
+        try { if (isViewerPath(new URL(String(url||''), 'http://x').pathname)) _push(st,ti,url); } catch(e) { _push(st,ti,url); }
+      };
+      history.replaceState = function(st,ti,url) {
+        try { if (isViewerPath(new URL(String(url||''), 'http://x').pathname)) _replace(st,ti,url); } catch(e) { _replace(st,ti,url); }
+      };
     }
-    history.pushState    = function(st,ti,url) {
-      try { if (isViewerPath(new URL(String(url||''), 'http://x').pathname)) _push(st,ti,url); } catch(e) { _push(st,ti,url); }
-    };
-    history.replaceState = function(st,ti,url) {
-      try { if (isViewerPath(new URL(String(url||''), 'http://x').pathname)) _replace(st,ti,url); } catch(e) { _replace(st,ti,url); }
-    };
 
-    // ── 5. Asset proxy — redirect cross-origin requests to local cached files ──
+    // ── 3. Asset proxy — redirect cross-origin requests to local cached files ──
     // Three.js and other JS engines construct asset URLs at runtime (e.g. CDN_PATH + "/assets/...")
     // The Service Worker cannot intercept cross-origin requests, so we proxy at the JS level.
     var __ST_ORIGINS = {
@@ -262,7 +323,7 @@ function patchAndGuardHtml(
       }
     } catch(ep) {}
 
-    // ── 6. Auto-remove cookie/GDPR consent popups ─────────────────────────
+    // ── 4. Auto-remove cookie/GDPR consent popups ─────────────────────────
     function removeCookieBanners() {
       var ids = ['CybotCookiebotDialog','onetrust-consent-sdk','onetrust-banner-sdk',
         'onetrust-accept-btn-handler','cookie-law-info-bar','cookie_action_close_header',
@@ -311,18 +372,42 @@ function patchAndGuardHtml(
   return guard + "\n" + html;
 }
 
-// Strip any srcset/data-srcset entries that are NOT already local /api/viewer/... paths.
-// If all entries are external, remove the attribute entirely so the browser falls back to src.
-// This fixes existing crawled sessions where srcset was not rewritten during crawl phase.
-function stripExternalSrcsets(html: string): string {
-  return html.replace(/(\s(?:srcset|data-srcset))=["']([^"']+)["']/gi, (match, attr, value) => {
-    const kept = value.split(",").map((part: string) => {
-      const url = part.trim().split(/\s+/)[0];
-      return url.startsWith("/api/viewer/") ? part : null;
-    }).filter(Boolean) as string[];
-    if (kept.length === 0) return ""; // remove attribute entirely
-    return `${attr}="${kept.join(", ")}"`;
+function stripIntegrityAttrs(html: string): string {
+  return html.replace(/\sintegrity\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, "");
+}
+
+function rewriteAnchorsToViewer(html: string, sessionId: string, siteOrigin: string): string {
+  const $ = cheerio.load(html);
+  const siteHost = (() => { try { return new URL(siteOrigin).hostname; } catch { return ""; } })();
+
+  $("a[href]").each((_, el) => {
+    const href = ($(el).attr("href") || "").trim();
+    if (!href) return;
+    if (
+      href.startsWith("#")
+      || href.startsWith("mailto:")
+      || href.startsWith("tel:")
+      || href.startsWith("javascript:")
+      || href.startsWith("/api/viewer/site/")
+    ) return;
+
+    if (href.startsWith("/")) {
+      $(el).attr("href", `/api/viewer/site/${sessionId}${href}`);
+      return;
+    }
+
+    try {
+      const u = new URL(href);
+      if (siteHost && u.hostname === siteHost) {
+        $(el).attr("href", `/api/viewer/site/${sessionId}${u.pathname}${u.search}`);
+      }
+    } catch {
+      // relative path without slash, e.g. "projects/foo"
+      $(el).attr("href", `/api/viewer/site/${sessionId}/${href.replace(/^\/+/, "")}`);
+    }
   });
+
+  return $.html();
 }
 
 // Detect the "real" MIME type for a saved asset file.
@@ -354,12 +439,25 @@ const MIME_MAP: Record<string, string> = {
   webm: "video/webm",
   ogg:  "audio/ogg",
   mp3:  "audio/mpeg",
+  webmanifest: "application/manifest+json; charset=utf-8",
   ico:  "image/x-icon",
   glb:  "model/gltf-binary",
   gltf: "model/gltf+json",
   ktx2: "image/ktx2",
   bin:  "application/octet-stream",
 };
+
+/** Avoid Express `sendFile` (uses `send`) — it can return 403 Forbidden on some Windows absolute paths. */
+function pipeLocalFile(res: any, absolutePath: string, contentTypeOverride?: string | null): void {
+  const ct =
+    (contentTypeOverride && String(contentTypeOverride).trim()) || detectContentType(absolutePath);
+  if (ct) res.setHeader("Content-Type", ct);
+  const stream = fs.createReadStream(absolutePath);
+  stream.on("error", () => {
+    if (!res.headersSent) res.status(404).json({ error: "File not found" });
+  });
+  stream.pipe(res);
+}
 
 function detectContentType(filePath: string): string {
   const name = path.basename(filePath);
@@ -434,8 +532,9 @@ function sendHtmlWithGuard(res: any, filePath: string, sessionId: string, siteOr
   if (filePath.endsWith(".html")) {
     try {
       const raw = fs.readFileSync(filePath, "utf-8");
-      const stripped = stripExternalSrcsets(raw);
-      const html = patchAndGuardHtml(stripped, sessionId, siteOrigin, capturedOrigins);
+      const cleaned = stripIntegrityAttrs(raw);
+      const rewritten = rewriteAnchorsToViewer(cleaned, sessionId, siteOrigin);
+      const html = patchAndGuardHtml(rewritten, sessionId, siteOrigin, capturedOrigins);
       res.setHeader("Content-Type", "text/html; charset=utf-8");
       res.send(html);
       return;
@@ -467,21 +566,115 @@ function sendHtmlWithGuard(res: any, filePath: string, sessionId: string, siteOr
   // "photo.jpg_abc123") are served with the correct MIME type instead of
   // application/octet-stream.
   if (detectedCt) res.setHeader("Content-Type", detectedCt);
-  res.sendFile(filePath);
+  pipeLocalFile(res, filePath);
 }
 
 function getSiteOrigin(session: ReturnType<typeof getSession>): string {
   try { return new URL(session?.url ?? "").origin; } catch { return "https://example.com"; }
 }
 
+function normalizePathname(pathname: string): string {
+  let p = pathname.replace(/\\/g, "/");
+  try {
+    p = decodeURIComponent(p);
+  } catch {}
+  if (!p.startsWith("/")) p = "/" + p;
+  p = p.replace(/\/{2,}/g, "/");
+  if (p.length > 1 && p.endsWith("/")) p = p.slice(0, -1);
+  return p;
+}
+
+function resolvePageFromLinksIndex(outputDir: string, requestPath: string, siteOrigin: string): string | null {
+  const linksFile = path.join(outputDir, "links.json");
+  if (!fs.existsSync(linksFile)) return null;
+
+  try {
+    const parsed = JSON.parse(fs.readFileSync(linksFile, "utf-8"));
+    const pages = Array.isArray(parsed?.pages) ? parsed.pages : [];
+    const reqNorm = normalizePathname(requestPath);
+    const reqNoHtml = reqNorm.replace(/\.html$/i, "");
+    const reqLower = reqNoHtml.toLowerCase();
+    const reqLastSeg = reqLower.split("/").filter(Boolean).pop() || "";
+    let bestSlugMatch: string | null = null;
+
+    for (const page of pages) {
+      const url = typeof page?.url === "string" ? page.url : "";
+      const localPath = typeof page?.localPath === "string" ? page.localPath : "";
+      if (!url || !localPath) continue;
+      try {
+        const pageUrl = new URL(url, siteOrigin);
+        const pageNorm = normalizePathname(pageUrl.pathname);
+        const pageNoHtml = pageNorm.replace(/\.html$/i, "");
+        const pageLower = pageNoHtml.toLowerCase();
+        if (pageNorm === reqNorm || pageNoHtml === reqNoHtml || pageLower === reqLower) {
+          const resolved = path.join(outputDir, localPath);
+          if (fs.existsSync(resolved)) return resolved;
+        }
+
+        const pageLastSeg = pageLower.split("/").filter(Boolean).pop() || "";
+        if (!bestSlugMatch && reqLastSeg && pageLastSeg && reqLastSeg === pageLastSeg) {
+          const resolved = path.join(outputDir, localPath);
+          if (fs.existsSync(resolved)) {
+            bestSlugMatch = resolved;
+          }
+        }
+      } catch {}
+    }
+    if (bestSlugMatch) return bestSlugMatch;
+  } catch {}
+
+  return null;
+}
+
+function pathCandidates(safePath: string): string[] {
+  const candidates = new Set<string>();
+  const normalized = safePath.replace(/\\/g, "/");
+  candidates.add(normalized);
+  try {
+    candidates.add(decodeURIComponent(normalized));
+  } catch {}
+
+  // Encode each segment to support files stored with percent-encoded names.
+  for (const p of [...candidates]) {
+    const encoded = p.split("/").map((seg) => encodeURIComponent(seg)).join("/");
+    candidates.add(encoded);
+  }
+
+  return [...candidates];
+}
+
+function firstExistingPath(baseDir: string, relativeCandidates: string[]): string | null {
+  for (const rel of relativeCandidates) {
+    const abs = path.resolve(path.join(baseDir, rel));
+    if (fs.existsSync(abs)) return abs;
+  }
+  return null;
+}
+
+/**
+ * Turn the Express splat into a path segment safe for path.join(outputDir, …).
+ * On Windows, a leading "/" or "\\" makes path.join treat the rest as absolute
+ * (e.g. join("D:\\crawl", "/assets/x") → "D:\\assets\\x") → false "under root" → 403.
+ */
+function viewerRelativePath(splat: string): string {
+  let p = path.normalize(splat || "index.html").replace(/^(\.\.[/\\])+/, "");
+  p = p.replace(/^[\\/]+/, "");
+  const parts = p.split(/[/\\]+/).filter((seg) => {
+    if (!seg || seg === "." || seg === "..") return false;
+    if (/^[a-zA-Z]:$/.test(seg)) return false; // "C:" would make path.join escape the crawl root on Windows
+    return true;
+  });
+  if (parts.length === 0) return "index.html";
+  return parts.join(path.sep);
+}
+
 router.get("/viewer/site/:sessionId/{*splat}", async (req, res, next): Promise<void> => {
   const sessionId = Array.isArray(req.params.sessionId) ? req.params.sessionId[0] : req.params.sessionId;
-  // Derive outputDir from convention — works even after server restart (no in-memory session needed)
   const session = getSession(sessionId);
-  const outputDir = session?.outputDir ?? path.join(os.homedir(), "crawled-sites", sessionId);
+  const root = resolveSessionOutputRoot(sessionId);
   const siteOrigin = getSiteOrigin(session);
 
-  if (!fs.existsSync(outputDir)) {
+  if (!root) {
     res.status(404).json({ error: "Output directory not found" });
     return;
   }
@@ -493,50 +686,116 @@ router.get("/viewer/site/:sessionId/{*splat}", async (req, res, next): Promise<v
       ? splatRaw
       : "index.html";
   const splat = splatStr || "index.html";
-  const safePath = path.normalize(splat).replace(/^(\.\.[/\\])+/, "");
-  const filePath = path.join(outputDir, safePath);
+  const safePath = viewerRelativePath(splat);
+  const filePath = path.resolve(path.join(root, safePath));
 
-  if (!filePath.startsWith(outputDir)) {
-    res.status(403).json({ error: "Forbidden" });
+  if (process.env.SITE_CRAWLER_DEBUG_VIEWER === "1") {
+    console.log(
+      "[viewer/site]",
+      JSON.stringify({ sessionId, sitePath: safePath, splat, root, filePath, exists: fs.existsSync(filePath) }),
+    );
+  }
+
+  if (fs.existsSync(filePath)) {
+    sendHtmlWithGuard(res, filePath, sessionId, siteOrigin, root);
     return;
   }
 
-  if (!fs.existsSync(filePath)) {
-    const indexPath = path.join(outputDir, "index.html");
+  const relCandidates = pathCandidates(safePath);
+  const existing = firstExistingPath(root, relCandidates);
+  if (existing) {
+    sendHtmlWithGuard(res, existing, sessionId, siteOrigin, root);
+    return;
+  }
+
+  if (safePath.startsWith("assets/")) {
+    try {
+      const host = new URL(siteOrigin).hostname;
+      const tail = safePath.slice("assets/".length).replace(/\\/g, "/");
+      const hostPrefixedCandidates = pathCandidates(path.posix.join("assets", host, tail));
+      const hostPrefixed = firstExistingPath(root, hostPrefixedCandidates);
+      if (hostPrefixed) {
+        sendHtmlWithGuard(res, hostPrefixed, sessionId, siteOrigin, root);
+        return;
+      }
+    } catch {
+      /* ignore */
+    }
+
+    // Last-resort fallback: fetch missing asset from origin and cache it.
+    const firstCandidate = relCandidates[0] || safePath;
+    const m = firstCandidate.match(/^assets\/([^/]+)\/(.+)$/);
+    if (m) {
+      const originHost = m[1];
+      const originPath = m[2];
+      try {
+        const originalUrl = `https://${originHost}/${originPath}`;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 12000);
+        const upstream = await fetch(originalUrl, { signal: controller.signal });
+        clearTimeout(timer);
+
+        if (upstream.ok) {
+          const buf = Buffer.from(await upstream.arrayBuffer());
+          if (buf.length > 0) {
+            const targetRel = path.posix.join("assets", originHost, originPath);
+            const targetAbs = path.resolve(path.join(root, targetRel));
+            fs.mkdirSync(path.dirname(targetAbs), { recursive: true });
+            fs.writeFileSync(targetAbs, buf);
+            if (fs.existsSync(targetAbs)) {
+              pipeLocalFile(res, targetAbs, upstream.headers.get("content-type"));
+              return;
+            }
+          }
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  const isHtmlLikeRequest = !path.extname(safePath) || safePath.toLowerCase().endsWith(".html");
+  if (isHtmlLikeRequest) {
+    const fromLinksIndex = resolvePageFromLinksIndex(root, safePath, siteOrigin);
+    if (fromLinksIndex) {
+      sendHtmlWithGuard(res, fromLinksIndex, sessionId, siteOrigin, root);
+      return;
+    }
+
+    const indexPath = path.join(root, "index.html");
     if (fs.existsSync(indexPath)) {
-      sendHtmlWithGuard(res, indexPath, sessionId, siteOrigin, outputDir);
+      sendHtmlWithGuard(res, indexPath, sessionId, siteOrigin, root);
       return;
     }
-    const allHtml = fs.readdirSync(outputDir).filter((f) => f.endsWith(".html"));
+
+    const allHtml = fs.readdirSync(root).filter((f) => f.endsWith(".html"));
     if (allHtml.length > 0) {
-      sendHtmlWithGuard(res, path.join(outputDir, allHtml[0]), sessionId, siteOrigin, outputDir);
+      sendHtmlWithGuard(res, path.join(root, allHtml[0]), sessionId, siteOrigin, root);
       return;
     }
-    res.status(404).json({ error: "File not found" });
-    return;
   }
 
-  sendHtmlWithGuard(res, filePath, sessionId, siteOrigin, outputDir);
+  res.status(404).json({ error: "File not found" });
 });
 
 router.get("/viewer/site/:sessionId", async (req, res): Promise<void> => {
   const sessionId = Array.isArray(req.params.sessionId) ? req.params.sessionId[0] : req.params.sessionId;
   const session = getSession(sessionId);
-  const outputDir = session?.outputDir ?? path.join(os.homedir(), "crawled-sites", sessionId);
+  const root = resolveSessionOutputRoot(sessionId);
   const siteOrigin = getSiteOrigin(session);
 
-  if (!fs.existsSync(outputDir)) {
+  if (!root) {
     res.status(404).json({ error: "Output directory not found" });
     return;
   }
 
-  const indexPath = path.join(outputDir, "index.html");
+  const indexPath = path.join(root, "index.html");
   if (fs.existsSync(indexPath)) {
-    sendHtmlWithGuard(res, indexPath, sessionId, siteOrigin, outputDir);
+    sendHtmlWithGuard(res, indexPath, sessionId, siteOrigin, root);
     return;
   }
 
-  const allHtml = fs.readdirSync(outputDir).filter((f) => f.endsWith(".html"));
+  const allHtml = fs.readdirSync(root).filter((f) => f.endsWith(".html"));
   if (allHtml.length > 0) {
     res.redirect(`/api/viewer/site/${sessionId}/${allHtml[0]}`);
     return;

@@ -14,6 +14,7 @@ import { formatDuration } from "@/lib/format";
 export default function Home() {
   const [url, setUrl] = useState("");
   const [depth, setDepth] = useState("5");
+  const [outputDir, setOutputDir] = useState("");
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
@@ -37,8 +38,12 @@ export default function Home() {
   const handleStart = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!url) return;
-    
-    startMutation.mutate({ data: { url, depth: parseInt(depth, 10) } }, {
+
+    startMutation.mutate({ data: {
+      url,
+      depth: parseInt(depth, 10),
+      outputDir: outputDir.trim() || undefined,
+    } }, {
       onSuccess: (data) => {
         setActiveSessionId(data.id);
       }
@@ -75,59 +80,78 @@ export default function Home() {
 
         <Card className="border-primary/20 bg-card">
           <CardContent className="p-6">
-            <form onSubmit={handleStart} className="flex gap-4 items-end">
-              <div className="flex-1 space-y-2">
-                <Label htmlFor="url" className="font-mono">Target URL</Label>
+            <form onSubmit={handleStart} className="space-y-4">
+              <div className="flex gap-4 items-end">
+                <div className="flex-1 space-y-2">
+                  <Label htmlFor="url" className="font-mono">Target URL</Label>
+                  <Input 
+                    id="url" 
+                    value={url} 
+                    onChange={e => setUrl(e.target.value)} 
+                    placeholder="https://example.com"
+                    className="font-mono bg-background"
+                    disabled={isActiveSessionRunning}
+                    data-testid="input-url"
+                    required
+                    type="url"
+                  />
+                </div>
+                <div className="w-24 space-y-2">
+                  <Label htmlFor="depth" className="font-mono">Depth</Label>
+                  <Input 
+                    id="depth" 
+                    type="number" 
+                    min="1" 
+                    max="10" 
+                    value={depth} 
+                    onChange={e => setDepth(e.target.value)} 
+                    className="font-mono bg-background text-center"
+                    disabled={isActiveSessionRunning}
+                    data-testid="input-depth"
+                  />
+                </div>
+                <div className="w-32">
+                  {isActiveSessionRunning ? (
+                    <Button 
+                      type="button" 
+                      variant="destructive" 
+                      className="w-full gap-2 font-mono" 
+                      onClick={handleStop}
+                      disabled={stopMutation.isPending}
+                      data-testid="button-stop"
+                    >
+                      <Square className="h-4 w-4" fill="currentColor" />
+                      STOP
+                    </Button>
+                  ) : (
+                    <Button 
+                      type="submit" 
+                      className="w-full gap-2 font-mono"
+                      disabled={startMutation.isPending || !url}
+                      data-testid="button-start"
+                    >
+                      <Play className="h-4 w-4" fill="currentColor" />
+                      START
+                    </Button>
+                  )}
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <Label htmlFor="output-dir" className="font-mono">Output Folder (optional)</Label>
                 <Input 
-                  id="url" 
-                  value={url} 
-                  onChange={e => setUrl(e.target.value)} 
-                  placeholder="https://example.com"
+                  id="output-dir" 
+                  type="text"
+                  value={outputDir}
+                  onChange={e => setOutputDir(e.target.value)}
+                  placeholder="C:\\Users\\<you>\\crawled-sites\\my-session"
                   className="font-mono bg-background"
                   disabled={isActiveSessionRunning}
-                  data-testid="input-url"
-                  required
-                  type="url"
+                  data-testid="input-output-dir"
                 />
-              </div>
-              <div className="w-24 space-y-2">
-                <Label htmlFor="depth" className="font-mono">Depth</Label>
-                <Input 
-                  id="depth" 
-                  type="number" 
-                  min="1" 
-                  max="10" 
-                  value={depth} 
-                  onChange={e => setDepth(e.target.value)} 
-                  className="font-mono bg-background text-center"
-                  disabled={isActiveSessionRunning}
-                  data-testid="input-depth"
-                />
-              </div>
-              <div className="w-32">
-                {isActiveSessionRunning ? (
-                  <Button 
-                    type="button" 
-                    variant="destructive" 
-                    className="w-full gap-2 font-mono" 
-                    onClick={handleStop}
-                    disabled={stopMutation.isPending}
-                    data-testid="button-stop"
-                  >
-                    <Square className="h-4 w-4" fill="currentColor" />
-                    STOP
-                  </Button>
-                ) : (
-                  <Button 
-                    type="submit" 
-                    className="w-full gap-2 font-mono"
-                    disabled={startMutation.isPending || !url}
-                    data-testid="button-start"
-                  >
-                    <Play className="h-4 w-4" fill="currentColor" />
-                    START
-                  </Button>
-                )}
+                <p className="text-xs text-muted-foreground font-mono">
+                  If empty, default folder is used automatically.
+                </p>
               </div>
             </form>
           </CardContent>
