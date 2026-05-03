@@ -171,7 +171,7 @@ function contentTypeToExt(ct: string): string {
   return "";
 }
 
-function urlToLocalPath(assetUrl: string, assetsDir: string, contentType = ""): string {
+function urlToLocalPath(assetUrl: string, storageRoot: string, contentType = ""): string {
   try {
     const u = new URL(assetUrl);
     let pathname = u.pathname.replace(/^\//, "");
@@ -186,30 +186,51 @@ function urlToLocalPath(assetUrl: string, assetsDir: string, contentType = ""): 
       pathname = base + qhash + ext;
     }
 
-    let localPath = path.join(assetsDir, u.hostname, pathname);
+    let localPath = path.join(storageRoot, u.hostname, pathname);
     // Add extension from Content-Type when the URL path has none (e.g. /gtag/js?id=…)
     if (contentType && !path.extname(localPath)) {
       const ext = contentTypeToExt(contentType);
       if (ext) localPath = localPath + ext;
     }
     return localPath;
-  } catch { return path.join(assetsDir, "misc", Math.random().toString(36).slice(2)); }
+  } catch { return path.join(storageRoot, "misc", Math.random().toString(36).slice(2)); }
 }
 
-// Convert local absolute path to the viewer API URL
-function localPathToApiUrl(localAbsPath: string, assetsDir: string, sessionId: string): string {
-  const rel = path.relative(assetsDir, localAbsPath).replace(/\\/g, "/");
-  return `/api/viewer/site/${sessionId}/assets/${rel}`;
+const IMAGE_CT_RE = /^image\//i;
+const IMAGE_URL_EXT_RE = /\.(png|jpe?g|gif|webp|avif|svg|ico|bmp|tiff?|ktx2)(\?|#|$)/i;
+
+function isCapturedImage(url: string, contentType: string): boolean {
+  if (IMAGE_CT_RE.test(contentType)) return true;
+  try {
+    return IMAGE_URL_EXT_RE.test(new URL(url).pathname);
+  } catch {
+    return false;
+  }
+}
+
+// Convert local absolute path to the viewer API URL (/assets/… or /images/…)
+function localPathToApiUrl(localAbsPath: string, assetsDir: string, imagesDir: string, sessionId: string): string {
+  const abs = path.resolve(localAbsPath);
+  const imgRoot = path.resolve(imagesDir);
+  const astRoot = path.resolve(assetsDir);
+  const relImg = path.relative(imgRoot, abs);
+  if (relImg !== "" && !relImg.startsWith("..") && !path.isAbsolute(relImg)) {
+    return `/api/viewer/site/${sessionId}/images/${relImg.replace(/\\/g, "/")}`;
+  }
+  const relAst = path.relative(astRoot, abs);
+  return `/api/viewer/site/${sessionId}/assets/${relAst.replace(/\\/g, "/")}`;
 }
 
 // Global map: absolute original URL → local abs path (accumulated across all pages in a crawl)
 type AssetMap = Map<string, string>;
 
-const IMAGE_CT_RE = /^image\//i;
-
 async function setupAssetInterception(
-  page: Page, assetsDir: string, globalMap: AssetMap, signal: AbortSignal,
-  onImageCaptured?: () => void
+  page: Page,
+  assetsDir: string,
+  imagesDir: string,
+  globalMap: AssetMap,
+  signal: AbortSignal,
+  onImageCaptured?: () => void,
 ): Promise<void> {
   page.on("response", async (response: Response) => {
     if (signal.aborted) return;
@@ -243,8 +264,9 @@ async function setupAssetInterception(
         return;
       }
 
-      // Compute local path — add extension from Content-Type if URL has none
-      const localPath = urlToLocalPath(url, assetsDir, ct);
+      // Compute local path — raster/vector images → images/; other captured assets → assets/
+      const storageRoot = isCapturedImage(url, ct) ? imagesDir : assetsDir;
+      const localPath = urlToLocalPath(url, storageRoot, ct);
 
       if (fs.existsSync(localPath)) {
         globalMap.set(url, localPath);
@@ -266,7 +288,7 @@ async function setupAssetInterception(
         if (!globalMap.has(origUrl)) globalMap.set(origUrl, localPath);
       }
       // Real-time image counter: fire callback when a new image asset is captured
-      if (onImageCaptured && IMAGE_CT_RE.test(ct)) onImageCaptured();
+      if (onImageCaptured && isCapturedImage(url, ct)) onImageCaptured();
     } catch {}
   });
 }
@@ -284,7 +306,8 @@ function rewriteCssUrls(
   cssOriginalUrl: string,
   globalMap: AssetMap,
   assetsDir: string,
-  sessionId: string
+  imagesDir: string,
+  sessionId: string,
 ): string {
   return css.replace(/url\(\s*(['"]?)([^'")\s]+)\1\s*\)/g, (match, quote, rawUrl) => {
     if (rawUrl.startsWith("data:") || rawUrl.startsWith("blob:")) return match;
@@ -293,7 +316,7 @@ function rewriteCssUrls(
     if (!full) return match;
     const localPath = globalMap.get(full);
     if (!localPath) return match;
-    const apiUrl = localPathToApiUrl(localPath, assetsDir, sessionId);
+    const apiUrl = localPathToApiUrl(localPath, assetsDir, imagesDir, sessionId);
     return `url('${apiUrl}')`;
   });
 }
@@ -306,12 +329,13 @@ function rewriteTextUrls(
   text: string,
   globalMap: AssetMap,
   assetsDir: string,
-  sessionId: string
+  imagesDir: string,
+  sessionId: string,
 ): string {
   const entries: [string, string][] = [];
   for (const [originalUrl, localAbsPath] of globalMap) {
     if (!fs.existsSync(localAbsPath)) continue;
-    const apiUrl = localPathToApiUrl(localAbsPath, assetsDir, sessionId);
+    const apiUrl = localPathToApiUrl(localAbsPath, assetsDir, imagesDir, sessionId);
     entries.push([originalUrl, apiUrl]);
   }
   if (entries.length === 0) return text;
@@ -329,8 +353,9 @@ function rewriteTextUrls(
 function rewriteSavedAssets(
   globalMap: AssetMap,
   assetsDir: string,
+  imagesDir: string,
   sessionId: string,
-  log: (msg: string) => void
+  log: (msg: string) => void,
 ): void {
   let cssCount = 0, textCount = 0, skipped = 0;
 
@@ -347,12 +372,12 @@ function rewriteSavedAssets(
 
       if (isCss) {
         // CSS: rewrite url() (handles relative + absolute) then also replace any remaining absolute URLs
-        rewritten = rewriteCssUrls(original, originalUrl, globalMap, assetsDir, sessionId);
-        rewritten = rewriteTextUrls(rewritten, globalMap, assetsDir, sessionId);
+        rewritten = rewriteCssUrls(original, originalUrl, globalMap, assetsDir, imagesDir, sessionId);
+        rewritten = rewriteTextUrls(rewritten, globalMap, assetsDir, imagesDir, sessionId);
         if (rewritten !== original) cssCount++;
       } else {
         // JS / JSON / other text: replace absolute URL string literals
-        rewritten = rewriteTextUrls(original, globalMap, assetsDir, sessionId);
+        rewritten = rewriteTextUrls(original, globalMap, assetsDir, imagesDir, sessionId);
         if (rewritten !== original) textCount++;
       }
 
@@ -370,14 +395,20 @@ function rewriteSavedAssets(
 
 // ─── Service Worker generation ─────────────────────────────────────────────────
 
-function generateServiceWorker(sessionId: string, globalMap: AssetMap, assetsDir: string, baseOrigin: string): string {
+function generateServiceWorker(
+  sessionId: string,
+  globalMap: AssetMap,
+  assetsDir: string,
+  imagesDir: string,
+  baseOrigin: string,
+): string {
   // Build exact URL map: originalAbsUrl → localApiUrl
   const exactMap: Record<string, string> = {};
   // Build path map: pathname → localApiUrl (for relative URL resolution)
   const pathMap: Record<string, string> = {};
 
   for (const [originalUrl, localAbsPath] of globalMap) {
-    const apiUrl = localPathToApiUrl(localAbsPath, assetsDir, sessionId);
+    const apiUrl = localPathToApiUrl(localAbsPath, assetsDir, imagesDir, sessionId);
     exactMap[originalUrl] = apiUrl;
     try {
       const pathname = new URL(originalUrl).pathname;
@@ -397,10 +428,10 @@ function generateServiceWorker(sessionId: string, globalMap: AssetMap, assetsDir
 const SESSION_ID = ${JSON.stringify(sessionId)};
 const BASE_ORIGIN = ${JSON.stringify(baseOrigin)};
 
-// originalAbsoluteUrl → /api/viewer/site/.../assets/...
+// originalAbsoluteUrl → /api/viewer/site/.../assets/... or .../images/...
 const EXACT_MAP = ${exactMapJson};
 
-// pathname (for same-origin relative URLs) → /api/viewer/site/.../assets/...
+// pathname (for same-origin relative URLs) → local viewer URL
 const PATH_MAP = ${pathMapJson};
 
 self.addEventListener('install', () => {
@@ -516,7 +547,8 @@ function rewriteHtmlAssets(
   sessionId: string,
   globalMap: AssetMap,
   assetsDir: string,
-  internalPageMap: Map<string, string>
+  imagesDir: string,
+  internalPageMap: Map<string, string>,
 ): string {
   const $ = cheerio.load(html);
 
@@ -526,7 +558,7 @@ function rewriteHtmlAssets(
     if (!full) return null;
     const localPath = globalMap.get(full);
     if (!localPath) return null;
-    return localPathToApiUrl(localPath, assetsDir, sessionId);
+    return localPathToApiUrl(localPath, assetsDir, imagesDir, sessionId);
   }
 
   // <script src>
@@ -754,9 +786,11 @@ export async function startCrawl(sessionId: string, startUrl: string, maxDepth: 
 
   const screenshotsDir = path.join(outputDir, "screenshots");
   const assetsDir = path.join(outputDir, "assets");
+  const imagesDir = path.join(outputDir, "images");
   fs.mkdirSync(outputDir, { recursive: true });
   fs.mkdirSync(screenshotsDir, { recursive: true });
   fs.mkdirSync(assetsDir, { recursive: true });
+  fs.mkdirSync(imagesDir, { recursive: true });
 
   // Global asset map: accumulated across ALL pages in this session
   const globalAssetMap: AssetMap = new Map();
@@ -836,7 +870,7 @@ export async function startCrawl(sessionId: string, startUrl: string, maxDepth: 
         page.setDefaultTimeout(45000);
 
         // ── 1. Hook asset interception BEFORE navigation ───────────────────────
-        await setupAssetInterception(page, assetsDir, globalAssetMap, signal,
+        await setupAssetInterception(page, assetsDir, imagesDir, globalAssetMap, signal,
           () => { session.imagesDownloaded++; });
 
         // ── 2. Navigate ───────────────────────────────────────────────────────
@@ -921,7 +955,7 @@ export async function startCrawl(sessionId: string, startUrl: string, maxDepth: 
 
         // ── 10. Rewrite HTML: static asset URLs → local API paths ─────────────
         // This ensures <script>, <link>, <img> etc load from local on first visit
-        let finalHtml = rewriteHtmlAssets(html, currentUrl, sessionId, globalAssetMap, assetsDir, internalPageMap);
+        let finalHtml = rewriteHtmlAssets(html, currentUrl, sessionId, globalAssetMap, assetsDir, imagesDir, internalPageMap);
 
         // ── 11. Inject Service Worker registration ────────────────────────────
         // SW intercepts ALL runtime fetch() calls (Three.js textures, API calls, etc.)
@@ -952,7 +986,7 @@ export async function startCrawl(sessionId: string, startUrl: string, maxDepth: 
     // After all pages crawled, we have the full globalAssetMap — generate sw.js.
     // SW now acts as a secondary fallback for any dynamically-constructed URLs
     // that were not statically rewritten in step 13.
-    const swContent = generateServiceWorker(sessionId, globalAssetMap, assetsDir, baseOrigin);
+    const swContent = generateServiceWorker(sessionId, globalAssetMap, assetsDir, imagesDir, baseOrigin);
     const swPath = path.join(outputDir, "sw.js");
     fs.writeFileSync(swPath, swContent, "utf-8");
 
@@ -964,7 +998,7 @@ export async function startCrawl(sessionId: string, startUrl: string, maxDepth: 
     // paths directly — no SW required for any URL that was statically captured.
     if (!signal.aborted) {
       addLog(session, "info", `Rewriting URLs in ${globalAssetMap.size} saved CSS/JS files to local paths...`);
-      rewriteSavedAssets(globalAssetMap, assetsDir, sessionId, (msg) =>
+      rewriteSavedAssets(globalAssetMap, assetsDir, imagesDir, sessionId, (msg) =>
         addLog(session, "info", msg)
       );
     }

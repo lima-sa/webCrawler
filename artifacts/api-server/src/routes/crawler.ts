@@ -154,17 +154,21 @@ router.get("/viewer/sessions", async (_req, res): Promise<void> => {
   res.json(completed);
 });
 
-/** Scan the assets/ dir to discover which external origins were captured during crawl */
+/** Hostnames under assets/ and images/ (captured CDNs) for viewer JS origin rewrites */
 function getCapturedOrigins(outputDir: string): string[] {
-  const assetsDir = path.join(outputDir, "assets");
-  if (!fs.existsSync(assetsDir)) return [];
-  try {
-    return fs.readdirSync(assetsDir, { withFileTypes: true })
-      .filter((d) => d.isDirectory())
-      .map((d) => `https://${d.name}`);
-  } catch {
-    return [];
+  const hosts = new Set<string>();
+  for (const sub of ["assets", "images"]) {
+    const dir = path.join(outputDir, sub);
+    if (!fs.existsSync(dir)) continue;
+    try {
+      for (const d of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (d.isDirectory()) hosts.add(`https://${d.name}`);
+      }
+    } catch {
+      /* ignore */
+    }
   }
+  return [...hosts];
 }
 
 // Inject guard to isolate the saved page from the parent frame and prevent auth-redirect loops
@@ -701,6 +705,16 @@ router.get("/viewer/site/:sessionId/{*splat}", async (req, res, next): Promise<v
     return;
   }
 
+  // Old crawls used /assets/... for everything; new layout stores images under /images/...
+  const tailFromAssets = safePath.replace(/^assets[/\\]/i, "");
+  if (tailFromAssets !== safePath) {
+    const underImages = path.resolve(path.join(root, "images", tailFromAssets));
+    if (fs.existsSync(underImages)) {
+      sendHtmlWithGuard(res, underImages, sessionId, siteOrigin, root);
+      return;
+    }
+  }
+
   const relCandidates = pathCandidates(safePath);
   const existing = firstExistingPath(root, relCandidates);
   if (existing) {
@@ -708,23 +722,33 @@ router.get("/viewer/site/:sessionId/{*splat}", async (req, res, next): Promise<v
     return;
   }
 
-  if (safePath.startsWith("assets/")) {
+  const tryAssetPrefix = async (prefix: "assets" | "images"): Promise<boolean> => {
+    if (!safePath.startsWith(`${prefix}/`)) return false;
     try {
       const host = new URL(siteOrigin).hostname;
-      const tail = safePath.slice("assets/".length).replace(/\\/g, "/");
-      const hostPrefixedCandidates = pathCandidates(path.posix.join("assets", host, tail));
+      const tail = safePath.slice(prefix.length + 1).replace(/\\/g, "/");
+      const hostPrefixedCandidates = pathCandidates(path.posix.join(prefix, host, tail));
       const hostPrefixed = firstExistingPath(root, hostPrefixedCandidates);
       if (hostPrefixed) {
         sendHtmlWithGuard(res, hostPrefixed, sessionId, siteOrigin, root);
-        return;
+        return true;
+      }
+      if (prefix === "assets") {
+        const imgHit = firstExistingPath(
+          root,
+          pathCandidates(path.posix.join("images", host, tail)),
+        );
+        if (imgHit) {
+          sendHtmlWithGuard(res, imgHit, sessionId, siteOrigin, root);
+          return true;
+        }
       }
     } catch {
       /* ignore */
     }
 
-    // Last-resort fallback: fetch missing asset from origin and cache it.
     const firstCandidate = relCandidates[0] || safePath;
-    const m = firstCandidate.match(/^assets\/([^/]+)\/(.+)$/);
+    const m = firstCandidate.match(new RegExp(`^${prefix}/([^/]+)/(.+)$`));
     if (m) {
       const originHost = m[1];
       const originPath = m[2];
@@ -738,13 +762,19 @@ router.get("/viewer/site/:sessionId/{*splat}", async (req, res, next): Promise<v
         if (upstream.ok) {
           const buf = Buffer.from(await upstream.arrayBuffer());
           if (buf.length > 0) {
-            const targetRel = path.posix.join("assets", originHost, originPath);
+            const ct = upstream.headers.get("content-type") || "";
+            const saveUnderImages =
+              /^image\//i.test(ct) ||
+              /\.(png|jpe?g|gif|webp|avif|svg|ico)(\?|$)/i.test(originPath);
+            const savePrefix: "assets" | "images" =
+              saveUnderImages ? "images" : prefix;
+            const targetRel = path.posix.join(savePrefix, originHost, originPath);
             const targetAbs = path.resolve(path.join(root, targetRel));
             fs.mkdirSync(path.dirname(targetAbs), { recursive: true });
             fs.writeFileSync(targetAbs, buf);
             if (fs.existsSync(targetAbs)) {
               pipeLocalFile(res, targetAbs, upstream.headers.get("content-type"));
-              return;
+              return true;
             }
           }
         }
@@ -752,7 +782,11 @@ router.get("/viewer/site/:sessionId/{*splat}", async (req, res, next): Promise<v
         /* ignore */
       }
     }
-  }
+    return false;
+  };
+
+  if (await tryAssetPrefix("assets")) return;
+  if (await tryAssetPrefix("images")) return;
 
   const isHtmlLikeRequest = !path.extname(safePath) || safePath.toLowerCase().endsWith(".html");
   if (isHtmlLikeRequest) {
